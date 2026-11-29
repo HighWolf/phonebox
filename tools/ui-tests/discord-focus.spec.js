@@ -161,3 +161,11 @@ test('screen share switched off on the computer drops the shared app name at onc
   await expect(page.locator('.w-discord')).not.toContainText('Space Racers');
   await expect(page.locator('.dcf-badge')).toHaveCount(0);
 });
+
+test('the chosen server\'s channel keys show how many are in them', async ({ page }) => {
+  await show(page);
+  await expect(page.locator('.dcf-chan', { hasText: 'Lounge' }).locator('.dcf-count')).toHaveText('👥 2');
+  await page.locator('.dcf-switch').click();
+  await page.locator('.dcf-srv', { hasText: 'Work' }).click();
+  await expect(page.locator('.dcf-chan', { hasText: 'Stand-up' }).locator('.dcf-count')).toHaveText('👥 1');
+});

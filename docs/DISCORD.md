@@ -52,8 +52,9 @@ channels as big keys (the one you are in first), the chat and the screen share. 
 channels, and the push-to-talk warning under the members, as in the list. Outside a voice channel the left side offers
 **Back to** the channel you were in last. The phone keeps only ids for this, in the panel's local storage: the last
 channel's (`dc-last`) and the servers used lately (`dc-recent`, for the switcher); names always come from Discord. A narrow widget drops the button labels,
-and a phone-sized one stacks the two sides. Favourites, who is in each channel and the input mode button stay in the
-list layout.
+and a phone-sized one stacks the two sides. The chosen server's channel keys show how many people are in them (see
+[below](#favourites-and-who-is-in-a-voice-channel)); favourites, the names of who is in each channel and the input mode
+button stay in the list layout.
 
 With both the widget's **Control** option and `discord.allowControl` (below) off, the widget only displays state. Joining
 works only for voice channels the agent already listed.
@@ -108,10 +109,21 @@ voice channels you want (☆ next to a channel), then **Done**. From then on the
 server with starred channels shows only those channels (plus the one you are in). With no favourites, every server
 shows as before. The favourites are saved in the widget's settings on the computer, so each Discord widget has its own.
 
-For favourites the agent also reads **who is in the voice channel**, every 10 seconds and for at most 20 channels: the
-starred channels first, then the channels of favourite servers without a starred one. Their names show under the channel,
-and the server shows how many people are in voice **in the channels that were read**, which may not be all of them. Other
-channels are not asked, and none are while the widget's **Channels** option is off.
+The agent also reads **who is in the voice channels** of the servers you have open, and of your favourites. It reads at
+most 20 channels every 10 seconds, in this order:
+
+1. The channels of the servers unfolded in the list, or of the server chosen in **Side by side**. These go first. A big
+   server is read in turns, the channels read longest ago first: with 60 voice channels each one is read every
+   30 seconds.
+2. The starred channels, then the channels of favourite servers without a starred one, in what is left of the 20.
+
+The names show under the channel (in **Side by side**, how many are in it), and the server shows how many people are in
+voice **in the channels that were read**, which may not be all of them. A read more than a minute old is dropped.
+
+While a server is open on screen the phone sends the agent only its id, again every 10 seconds; the agent accepts only
+servers it listed, and stops reading a server 30 seconds after the phone last sent it (you folded it, chose another,
+or the widget went off screen). This only changes which channels are read, never anything in Discord, so it needs no
+**Control** option. Other channels are not asked, and none are while the widget's **Channels** option is off.
 
 The phone only sends the id of a server or channel the agent itself listed, and the agent changes nothing but that
 widget's two favourite lists (`favGuilds`, `favChannels`).

@@ -48,6 +48,49 @@ public static class DiscordFavorites
         return [.. starred.Concat(rest).DistinctBy(c => c.Id).Take(MaxRooms)];
     }
 
+    /// <summary>Whether a Discord widget on an enabled page shows channels: only then may the phone have a server watched.</summary>
+    public static bool ChannelsShown(AgentConfig cfg) =>
+        cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == "discord" && w.Bool("channels") != false);
+
+    /// <summary>
+    /// The voice channels to read people for in one pass, at most <see cref="MaxRooms"/>, so watching adds no Discord
+    /// load, it only spreads the same reads over more channels. The servers open on a phone (<paramref name="watched"/>)
+    /// come first, the channels read longest ago (or never) before the others, so a big server is covered in turns; the
+    /// favourites (<see cref="WantedRooms"/>) fill what is left.
+    /// </summary>
+    public static List<DiscordChannel> RoomsToRead(AgentConfig cfg, IReadOnlyCollection<DiscordChannel> known,
+        IReadOnlyCollection<string> watched, IReadOnlyDictionary<string, RoomRead> rooms)
+    {
+        var open = ChannelsShown(cfg)
+            ? known.Where(c => c.GuildId is { } g && watched.Contains(g)).Select((c, i) => (c, i))
+                .OrderBy(x => rooms.TryGetValue(x.c.Id, out var r) ? r.At : long.MinValue).ThenBy(x => x.i).Select(x => x.c)
+            : [];
+        return [.. open.Concat(WantedRooms(cfg, known)).DistinctBy(c => c.Id).Take(MaxRooms)];
+    }
+
+    /// <summary>The channels whose people the phone may see: every channel of a watched server, and the favourites.</summary>
+    public static HashSet<string> RoomsShown(AgentConfig cfg, IReadOnlyCollection<DiscordChannel> known, IReadOnlyCollection<string> watched) =>
+        [.. (ChannelsShown(cfg) ? known.Where(c => c.GuildId is { } g && watched.Contains(g)) : []).Concat(WantedRooms(cfg, known)).Select(c => c.Id)];
+
+    /// <summary>Who was in a voice channel when it was last read (<see cref="Environment.TickCount64"/>); empty when nobody was.</summary>
+    public sealed record RoomRead(IReadOnlyList<DiscordMember> People, long At);
+
+    /// <summary>A read older than this is dropped: a channel not read for that long (crowded out, or refused) shows nobody rather than old names.</summary>
+    public const long RoomStaleMs = 60_000;
+
+    /// <summary>
+    /// Keeps what a pass found: the channels Discord answered for get their people (or nobody) and the time; the others
+    /// keep their last read until it is stale. Channels no longer shown are forgotten.
+    /// </summary>
+    public static Dictionary<string, RoomRead> MergeRooms(IReadOnlyDictionary<string, RoomRead> before,
+        IReadOnlyDictionary<string, IReadOnlyList<DiscordMember>> found, IEnumerable<string> answered, IReadOnlySet<string> shown, long now)
+    {
+        var next = before.Where(kv => shown.Contains(kv.Key) && now - kv.Value.At <= RoomStaleMs).ToDictionary();
+        foreach (var id in answered.Where(shown.Contains))
+            next[id] = new(found.TryGetValue(id, out var p) ? p : [], now);
+        return next;
+    }
+
     /// <param name="kind">"guild" or "channel".</param>
     /// <param name="known">Whether the agent reported this id (a server or voice channel in its current list).</param>
     public static Result Apply(ConfigStore cfg, string pageId, string widgetId, string? kind, string? id, bool on,

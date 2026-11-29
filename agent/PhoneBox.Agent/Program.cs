@@ -822,6 +822,10 @@ app.MapPost("/api/discord/chat/open", async (DiscordMonitor dc) =>
 app.MapGet("/api/discord/img", async (string kind, string id, string hash, DiscordMonitor dc, CancellationToken ct) =>
     await dc.ImageAsync(kind, id, hash, ct) is { } img
         ? Results.File(img.Data, img.Type, lastModified: null, entityTag: null, enableRangeProcessing: false) : Results.NotFound());
+// The servers a phone has open in a Discord widget (comma-separated ids the agent listed), renewed while they stay open:
+// who is in their voice channels is read too. Read-only, so no Control option; ignored unless a widget shows channels.
+app.MapPost("/api/discord/watch", (string? guilds, DiscordMonitor dc) =>
+    Results.Json(new { watched = dc.Watch((guilds ?? "").Split(',').Take(DiscordMonitor.MaxWatched * 2)) }));
 app.MapPost("/api/discord/{action}", async (string action, string? channel, DiscordMonitor dc) =>
     await dc.ActAsync(action, channel) is { } error ? Results.BadRequest(new { error }) : Results.Ok(new { ok = true }));
 

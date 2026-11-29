@@ -200,7 +200,7 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
         _io = io;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var reader = Task.Run(() => ReadLoop(io, stop.Token), CancellationToken.None);
-        Task<Dictionary<string, IReadOnlyList<DiscordMember>>>? roomsTask = null; // reads beside the loop, so a slow answer never holds up mute or deafen
+        Task<(IReadOnlyDictionary<string, IReadOnlyList<DiscordMember>>, IReadOnlyCollection<string>)>? roomsTask = null; // reads beside the loop, so a slow answer never holds up mute or deafen
         try
         {
             _snap = Empty("Waiting for you to approve PhoneBox in Discord…");
@@ -215,7 +215,8 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
             _guildTried.Clear();
             var channelsAt = DateTime.MinValue;
             var channelsEvery = TimeSpan.Zero;
-            var rooms = new Dictionary<string, IReadOnlyList<DiscordMember>>(); // favourite voice channels: who is in them
+            var rooms = new Dictionary<string, DiscordFavorites.RoomRead>(); // favourite and watched voice channels: who is in them, and when that was read
+            _watched.Clear(); // ids from before a reconnect may name servers Discord no longer lists
             long roomsAt = 0; // when the last read was started
             string? speakingFor = null;
             long speakingRetryAt = 0; // after a failed (un)subscribe: when to set the channel's subscriptions up again
@@ -238,20 +239,25 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
                     channelsAt = DateTime.UtcNow;
                 }
                 var known = _guildChannels.Values.SelectMany(v => v).ToList();
-                var wanted = DiscordFavorites.WantedRooms(config.Get(), known);
+                var watched = WatchedGuilds();
+                // only what is wanted right now: a favourite removed or a server closed since the read started shows nobody any more
+                var show = DiscordFavorites.RoomsShown(config.Get(), known, watched);
+                IReadOnlyDictionary<string, IReadOnlyList<DiscordMember>> found = NoRooms;
+                IReadOnlyCollection<string> answered = [];
                 if (roomsTask is { IsCompleted: true })
                 {
-                    if (roomsTask.IsCompletedSuccessfully) rooms = await roomsTask;
+                    if (roomsTask.IsCompletedSuccessfully) (found, answered) = await roomsTask;
                     roomsTask = null;
                 }
+                // every pass, also without new reads: forgets closed servers and reads gone stale
+                rooms = DiscordFavorites.MergeRooms(rooms, found, answered, show, Environment.TickCount64);
+                var wanted = DiscordFavorites.RoomsToRead(config.Get(), known, watched, rooms);
                 if (wanted.Count > 0 && roomsTask is null && (roomsAt == 0 || Environment.TickCount64 - roomsAt > 10_000))
                 {
                     roomsAt = Environment.TickCount64;
-                    roomsTask = ReadRooms(wanted, stop.Token, stillWanted: id => DiscordFavorites.WantedRooms(config.Get(), known).Any(c => c.Id == id));
+                    roomsTask = ReadRoomsPass(wanted, known, stop.Token);
                 }
-                // only what is wanted right now: a favourite removed since the read started shows nobody any more
-                var show = wanted.Select(c => c.Id).ToHashSet();
-                List<DiscordChannel> channels = [.. known.Select(c => show.Contains(c.Id) && rooms.TryGetValue(c.Id, out var p) ? c with { People = p } : c)];
+                List<DiscordChannel> channels = [.. known.Select(c => rooms.TryGetValue(c.Id, out var r) && r.People.Count > 0 ? c with { People = r.People } : c)];
                 var rev = Volatile.Read(ref _voiceRev);
                 var vs = await Request("GET_VOICE_SETTINGS", null, null, ct);
                 var sel = await Request("GET_SELECTED_VOICE_CHANNEL", null, null, ct);
@@ -589,7 +595,9 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
     /// the next pass, and when Discord is slow to answer the pass ends there instead of asking for the others too. Each
     /// one is asked for only while it is still wanted: the widget's page or option may be turned off during a pass.
     /// </summary>
-    internal async Task<Dictionary<string, IReadOnlyList<DiscordMember>>> ReadRooms(IReadOnlyList<DiscordChannel> wanted, CancellationToken ct, TimeSpan? wait = null, Func<string, bool>? stillWanted = null)
+    /// <param name="answered">Gets every channel Discord answered for, empty ones too, so an emptied channel stops showing people.</param>
+    internal async Task<Dictionary<string, IReadOnlyList<DiscordMember>>> ReadRooms(IReadOnlyList<DiscordChannel> wanted, CancellationToken ct, TimeSpan? wait = null,
+        Func<string, bool>? stillWanted = null, ICollection<string>? answered = null)
     {
         var rooms = new Dictionary<string, IReadOnlyList<DiscordMember>>();
         foreach (var c in wanted)
@@ -600,6 +608,7 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
             {
                 var people = MembersOf((await Request("GET_CHANNEL", new JsonObject { ["channel_id"] = c.Id }, null, ct, wait ?? RoomWait))?["voice_states"]);
                 if (people.Count > 0) rooms[c.Id] = people;
+                answered?.Add(c.Id);
             }
             catch (TimeoutException) { break; }
             catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug("discord: people in {Channel}: {Msg}", c.Id, ex.Message); }
