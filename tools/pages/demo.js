@@ -129,6 +129,23 @@
   const feedsCanOpen = (c) => shownWidgets(c).some((w) => w.type === 'feeds' && w.options?.open === true);
 
   // What the agent sends to a phone (AgentConfig.ToPublic): no commands, keys, tokens or what a rule matches on.
+  const mqttListed = (w) => [...new Set(String(w.options?.actions || '').split(',').map((s) => s.trim()).filter(Boolean))];
+  const mqttControls = (w) => w.type === 'mqtt' && w.options?.control === true;
+  // a slider's range as the agent keeps it (ShortcutValues.Range): each bound within ±1e12 and at most 6 decimals, in
+  // order, and a step that is a positive number (at least 0.000001) or 1
+  const mqttBound = (x) => +Math.min(1e12, Math.max(-1e12, x)).toFixed(6);
+  const mqttRange = (r) => {
+    let min = Number.isFinite(+r?.min) ? mqttBound(+r.min) : 0, max = Number.isFinite(+r?.max) ? mqttBound(+r.max) : 100;
+    if (max < min) [min, max] = [max, min];
+    const step = Number.isFinite(+r?.step) && +r.step > 0 ? mqttBound(Math.max(+r.step, 1e-6)) : 1;
+    return { min, max, step };
+  };
+  function mqttActionsFor(c) {
+    const wanted = new Set(shownWidgets(c).filter(mqttControls).flatMap(mqttListed));
+    const shown = (c.mqtt?.actions || []).filter((a) => a && wanted.has(a.id)).map((a) => ({ id: a.id, name: a.name || a.id, kind: a.kind || 'button',
+      askFirst: a.askFirst !== false, stateKey: a.stateKey || null, range: a.range ? mqttRange(a.range) : null }));
+    return shown.length ? shown : null;
+  }
   function publicConfig(c) {
     const options = (w) => w.type === 'command' ? Object.fromEntries(Object.entries(w.options || {}).filter(([k]) => k === 'title' || k === 'interval')) : w.options ?? null;
     return {
@@ -145,13 +162,18 @@
         // like AgentConfig.ToPublic: a page's own upright layout, and each widget's place on it
         upright: p.upright === true ? true : undefined,
         widgets: (p.widgets || []).map((w) => ({ id: w.id, type: w.type, x: w.x, y: w.y, w: w.w, h: w.h, appearance: w.appearance ?? null,
+          landscapeHidden: w.landscapeHidden === true ? true : undefined,
           upright: p.upright === true && w.upright ? { ...w.upright } : undefined, options: options(w) })) })),
       // iconRev / iconUpload: the agent sets them when a shortcut has a picture (and when the user uploaded it). The demo
       // has no uploads and serves no /agent/api/shortcuts/icon, so a config that sets them also needs that image mocked
       // (see button-cover.spec.js); without one the key keeps its emoji.
       shortcuts: (c.shortcuts || []).map(({ id, label, icon, color, toggle, cmd, longPress, cycle, iconRev, iconUpload, iconSize }) => ({ id, label, icon, color, iconSize: typeof iconSize === 'string' && ['m', 'l', 'max'].includes(iconSize.trim().toLowerCase()) ? iconSize.trim().toLowerCase() : undefined, toggle: !!toggle || cmd === 'builtin:mute', cycle: cmd === 'builtin:cycle' && (cycle || []).length > 0, hold: !!longPress && longPress !== id && (c.shortcuts || []).some((x) => x.id === longPress), iconRev: iconRev ?? null, iconUpload: iconUpload === true })),
       rules: (c.rules || []).map(({ id, name, enabled, when }) => ({ id, name, enabled: enabled !== false, when })),
-      charge: { enabled: !!c.charge?.enabled, min: c.charge?.min ?? 50, max: c.charge?.max ?? 80 },
+      charge: { enabled: !!c.charge?.enabled, min: c.charge?.min ?? 50, max: c.charge?.max ?? 80,
+        reminders: c.charge?.reminders === true, reminderAutoDismiss: c.charge?.reminderAutoDismiss === true },
+      // like MqttActions.ForPhone: the actions an MQTT widget on an enabled page lists with its control option on, without
+      // their topics, payloads, QoS or retain flags
+      mqttActions: mqttActionsFor(c),
       // bridge: the agent says whether this computer has a phone bridge (macOS) and whether its switch is on; the demo has
       // none, so only a config that sets it carries it (see bridge-overview.spec.js)
       ...(c.bridge ? { bridge: { clipboard: !!c.bridge.clipboard, supported: c.bridge.supported === true } } : {}),
@@ -514,7 +536,7 @@
     const deckAudio = window.__demoPulse === 'down' ? { available: false, error: 'The sound server did not answer (pactl)', devices: [], sessions: [] }
       : portable ? { ...deck.audio, sessions: [], devices: [{ id: 'default', name: 'System output', direction: 'output',
         default: true, volume: audio.volume, muted: audio.muted, peak: 0, channels: 1, canControl: true }] } : deck.audio;
-    return { ...deck, audio: deckAudio, allowListening: !!controls.allowListening, allowPower: !!controls.allowPower,
+    return { ...deck, platform: window.__demoOs || deck.platform, audio: deckAudio, allowListening: !!controls.allowListening, allowPower: !!controls.allowPower,
       // ControlDeck.Describe / DescribeShortcut: ids, labels and kinds only
       actions: (controls.actions || []).filter((a) => a.enabled !== false).map((a) => ({ id: a.id, name: a.label, kind: a.kind, state: actionState[a.id] ?? (/^(app|project|shortcut|focus)$/.test(a.kind) ? (c.shortcuts.some((x) => x.id === a.target) ? 'Ready' : 'Shortcut is missing') : null),
         available: !/^(app|project|shortcut|focus)$/.test(a.kind) || c.shortcuts.some((x) => x.id === a.target) })),
@@ -695,6 +717,13 @@
       actions: [], output: null, input: null, defaults: { ...deck.audio.defaults } });
     if (path.startsWith('/api/controls/task-output/')) return new Response(actionState[decodeURIComponent(path.split('/').pop())] ? '> made-up output: the demo runs no commands\n' : '', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     if (path === '/api/controls/state') return json(await deckState());
+    // only ids and peaks, as the agent's /api/controls/levels (#793): the meters move between state requests
+    if (path === '/api/controls/levels') {
+      const audio = (await deckState()).audio || {};
+      const wobble = (p) => Math.max(0, Math.min(1, (Number(p) || 0) * (0.8 + 0.4 * Math.random())));
+      return json({ devices: (audio.devices || []).map((d) => ({ id: d.id, peak: wobble(d.peak) })),
+        sessions: (audio.sessions || []).map((x) => ({ id: x.id, peak: wobble(x.peak) })) });
+    }
     if (path.startsWith('/api/controls/command/') && method === 'POST') return json(await controlCommand(path.split('/').pop(), q));
     if (path === '/api/state') return json(state(q.has('ev') ? +q.get('ev') : null));
     if (path === '/api/config') return json({ version: cfgVersion(), config: publicConfig(await config()) });
@@ -794,6 +823,43 @@
     if (path === '/api/docker') return json({ ...docker(), control: allows(await config(), (t) => t === 'docker') });
     // the MQTT widget: the state, the time of the last message and a kind of error, as the agent answers (never the broker or a topic)
     if (path === '/api/mqtt/status') { const c = await config(); return json(c.mqtt?.enabled === false ? { state: 'off', lastMessageAt: null, errorKind: null } : { state: 'connected', lastMessageAt: now() - 4000, errorKind: null }); }
+    // an MQTT widget's action: allowed only for a widget that lists it with control on, as the agent checks. The demo has
+    // no broker: a toggle's or a slider's state key takes the new state, as a device that reports it back would
+    if (path.startsWith('/api/mqtt/action/') && method === 'POST') {
+      const c = await config();
+      const id = decodeURIComponent(path.slice('/api/mqtt/action/'.length));
+      const a = (c.mqtt?.actions || []).find((x) => x && x.id === id);
+      // the asking widget only ("pageId/widgetId", or "pageId/stackId:cardId", card-<i> for a card without an id), on an
+      // enabled page, as PanelWidgets.Find
+      const asking = panelWidget(c, q.get('widget'), 'mqtt');
+      if (!a || !asking || !mqttControls(asking) || !mqttListed(asking).includes(id)) return json({ error: 'This action is not on an MQTT widget that may control it.', code: 'not-allowed' }, 403);
+      const value = q.get('value');
+      const kind = a.kind || 'button';
+      if (kind !== 'slider' && value !== null) return json({ error: 'This action takes no value.', code: 'value' }, 400);
+      // the new state reaches the other tabs too, as a pushed value does
+      const setState = (data) => { if (!a.stateKey) return; setPush(a.stateKey, data); bc.postMessage({ type: 'push', key: a.stateKey, value: data, ttl: null }); };
+      if (kind === 'toggle') {
+        const item = livePush()[a.stateKey]; // an expired state is no state
+        if (!item) return json({ error: 'The state of this toggle is not known yet.', code: 'state-unknown' }, 409);
+        let d = item.data; if (d && typeof d === 'object' && 'value' in d) d = d.value;
+        const on = d === true || (typeof d === 'number' && d !== 0) || (typeof d === 'string' && d.length > 0 && !['0', 'false', 'off', 'no'].includes(d.toLowerCase()));
+        // the state a device would report back, not the message itself: {"state":"OFF"} is a message, not "off"
+        setState(!on);
+      } else if (kind === 'slider') {
+        if (value === null || !/^-?[0-9]{1,15}(\.[0-9]{1,12})?$/.test(value)) return json({ error: 'The value must be a plain number, such as 37 or -2.5.', code: 'value' }, 400);
+        const { min, max, step } = mqttRange(a.range);
+        // as ShortcutValues.Clamp, which counts in decimals: into the range, to the nearest step (a half step rounds up),
+        // and one step back if that step is past the top. Here in whole numbers of the smallest decimal the bounds, the
+        // step and the value use, so 0.15 with a 0.1 step is 2 steps (0.2) and 0.1 steps end on 0.3, not 0.30000000000000004
+        const decimals = Math.min(12, Math.max(...[min, max, step, value].map((x) => (String(x).split('.')[1] || '').length)));
+        const scale = 10 ** decimals, whole = (x) => Math.round(+x * scale);
+        const [lo, hi, st] = [whole(min), whole(max), whole(step)];
+        let n = lo + Math.round((Math.min(hi, Math.max(lo, whole(value))) - lo) / st) * st;
+        if (n > hi) n -= st;
+        setState(n / scale);
+      }
+      return json({ ok: true });
+    }
     if (path === '/api/obs') { const c = await config(); return json({ ...obsState(), enabled: c.obs?.enabled !== false, control: widgets(c).some((w) => w.type === 'obs' && w.options?.control === true) }); }
     if (path === '/api/discord') {
       const c = await config();
@@ -819,6 +885,21 @@
       ],
       activity: [{ id: '76561198000000001', name: 'Ada', hasAvatar: true, kind: 'playing', game: 'Hades II', at: now() - 180000 }],
     } });
+    // Slack: the agent's last list of unread mentions and direct messages (made up; the agent never sends ids or links),
+    // with the text only while a Slack widget on an enabled page has "Show message text" on, like the agent
+    if (path === '/api/slack') {
+      const text = shownWidgets(await config()).some((w) => w.type === 'slack' && w.options?.text === true);
+      const item = (kind, sender, conversation, ago, said) => ({ kind, sender, conversation, at: now() - ago, text: text ? said : null });
+      return json({ enabled: true, snapshot: {
+        connected: true, error: null, updated: now() - 20000, count: 4, capped: false,
+        items: [
+          item('dm', 'Ada', 'Ada', 120000, 'Can you look at the <build> logs before the 3 pm sync?'),
+          item('mention', 'Linus', '#releases', 900000, '@demo the release notes are ready for review'),
+          item('dm', 'Grace', 'grace, alan, demo', 3600000, 'Lunch on Friday?'),
+          item('mention', 'Alan', '#design', 7200000, '@demo which icon did we pick for the panel?'),
+        ],
+      } });
+    }
     // the Steam library as the agent reads it from Steam's files: made-up games, covers drawn below
     if (path === '/api/steam/library') {
       const c = await config();
@@ -1105,7 +1186,7 @@
       }
       return json(await config(), 200, { 'X-Config-Version': String(cfgVersion()) });
     }
-    if (path === '/api/info') return json({ version: VERSION, os: 'windows', sensors: { lhm: 'connected' }, configPath: 'browser storage (demo)', logPath: '—', adb: 'demo', connected: true, devices: ['DEMO0001'], appMissing: [], usbProblem: null, webviewProblem: null });
+    if (path === '/api/info') return json({ version: VERSION, os: window.__demoOs || 'windows', sensors: { lhm: 'connected' }, configPath: 'browser storage (demo)', logPath: '—', adb: 'demo', connected: true, devices: ['DEMO0001'], appMissing: [], usbProblem: null, webviewProblem: null });
     // Pairing over Wi-Fi: a placeholder pattern instead of real QR codes (the demo has no agent to pair with)
     if (path === '/api/pair/start' && method === 'POST') {
       const box = (label) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29"><rect width="29" height="29" fill="#fff"/>${
@@ -1141,10 +1222,17 @@
       updated: now(),
     });
     if (path === '/api/claude/hook') {
-      // the extra accounts' settings.json files too, so the settings show where Install would write
-      const extra = (await config()).claude?.extraCredentialDirs || [];
+      // the extra accounts' settings.json files too, and with WSL watching on a running distro's, so the settings show
+      // where Install would write
+      const claude = (await config()).claude || {};
+      const extra = claude.extraCredentialDirs || [];
+      // with WSL watching on, a running distro's file and one in a distro that is stopped (installed to before)
+      const wsl = claude.watchWsl ? [
+        { label: 'WSL', path: '\\\\wsl.localhost\\Ubuntu\\home\\demo\\.claude\\settings.json', exists: true, installed: false, wsl: true, running: true },
+        { label: 'WSL', path: '\\\\wsl.localhost\\Debian\\home\\demo\\.claude\\settings.json', exists: true, installed: true, wsl: true, running: false },
+      ] : [];
       return json({ installed: false, path: '~/.claude/settings.json', paths: [{ label: null, path: '~/.claude/settings.json', exists: true, installed: false },
-        ...extra.map((d) => ({ label: d.label, path: d.dir.replace(/\/$/, '') + '/settings.json', exists: true, installed: false }))] });
+        ...extra.map((d) => ({ label: d.label, path: d.dir.replace(/\/$/, '') + '/settings.json', exists: true, installed: false })), ...wsl] });
     }
     if (method !== 'GET') return json({ ok: true });
     return json({ error: 'not in the demo' }, 404);

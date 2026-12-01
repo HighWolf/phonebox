@@ -2,6 +2,7 @@ package net.oxog.phonebox.deskpanel
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlarmManager
 import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
@@ -23,6 +24,7 @@ import android.os.SystemClock
 import android.os.Bundle
 import android.os.Build
 import android.os.VibrationEffect
+import android.provider.AlarmClock
 import android.os.Vibrator
 import android.text.format.DateFormat
 import android.util.Log
@@ -51,6 +53,7 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionException
 import java.util.Locale
 
@@ -67,6 +70,8 @@ class MainActivity : Activity(), SensorEventListener {
     /** False when Android could not start its WebView (#385): the activity then only shows why. */
     private val hasWeb get() = ::web.isInitialized
     private val panelLanguageTag = Regex("auto|[a-z]{2}(-[A-Za-z]{2,4})?")
+    // owner (GitHub's user and organization names) / repository
+    private val gitHubRepo = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
     private val panelPreferences by lazy { getSharedPreferences("panel-ui", MODE_PRIVATE) }
 
     private fun pairingContext(): Context {
@@ -133,6 +138,8 @@ class MainActivity : Activity(), SensorEventListener {
     private val standbySilenceMs = 12_000L          // this long with no answer at all => not reachable
     private val standbyHandler = Handler(Looper.getMainLooper())
     private val standbyProbes = Executors.newSingleThreadExecutor()
+    // #1035: a minute's count of this process's open file descriptors, logged by kind as it climbs (FdCensus)
+    private val fdChecks = Executors.newSingleThreadScheduledExecutor()
     private var standbyPowerReceiver: BroadcastReceiver? = null
     private var standbyUsbReceiver: BroadcastReceiver? = null
     private var standbyScreenReceiver: BroadcastReceiver? = null
@@ -425,7 +432,12 @@ class MainActivity : Activity(), SensorEventListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         link = AgentLink(this)
-        stream = AgentStream(link) { event, data ->
+        // once per process, not per activity, on a thread of its own: this activity's executor may be shut down before it runs
+        if (lastRunLogged.compareAndSet(false, true)) Thread({ logLastRun() }, "fd-last-run").apply { isDaemon = true }.start()
+        fdChecks.scheduleWithFixedDelay({ checkFds() }, 1, 1, TimeUnit.MINUTES)
+        // while the agent can't be reached, the stream asks less and less often, up to every 30 s (#1035): each
+        // attempt costs a connection, and the panel's own poll still notices the computer coming back
+        stream = AgentStream(link, retryMaxMs = PANEL_STREAM_RETRY_MAX_MS) { event, data ->
             markHostAnswer()   // a beat on the live stream is proof of life too
             val js = "window.onAgentStream && window.onAgentStream(${JSONObject.quote(event)}, ${JSONObject.quote(data)})"
             runOnUiThread { if (!destroyed) web.evaluateJavascript(js, null) }
@@ -531,6 +543,79 @@ class MainActivity : Activity(), SensorEventListener {
     private fun AlertDialog.pairingButtons(context: Context): AlertDialog = apply {
         window?.decorView?.layoutDirection = context.resources.configuration.layoutDirection
         listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { getButton(it)?.isAllCaps = false }
+    }
+
+    /**
+     * Connection settings (the page overview's Wi-Fi button): the addresses this phone tries for the active computer,
+     * a field for typing the computer's address on the current network, and a search of the phone's own network.
+     */
+    private fun showConnectionSettings() {
+        if (isFinishing || isDestroyed) return
+        val context = pairingContext()
+        val info = link.connectionInfo()
+        if (info == null) {
+            AlertDialog.Builder(this).setTitle(context.getString(R.string.conn_title)).setMessage(context.getString(R.string.conn_not_paired))
+                .setPositiveButton(context.getString(R.string.ok), null).setOnDismissListener { hideSystemUi() }.show().pairingButtons(context)
+            return
+        }
+        val none = context.getString(R.string.conn_none)
+        val via = when (link.route) {
+            AgentLink.Route.USB -> "USB"
+            AgentLink.Route.WIFI -> "Wi-Fi"
+            AgentLink.Route.NONE -> context.getString(R.string.conn_route_none)
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val input = android.widget.EditText(this).apply {
+            setText(info.manual.joinToString(", "))
+            hint = context.getString(R.string.conn_hint)
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val body = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(TextView(context).apply {
+                text = context.getString(R.string.conn_message, info.name.ifBlank { "PC" }, info.paired.joinToString().ifBlank { none },
+                    info.found ?: none, via)
+            })
+            addView(input)
+            // off by default: searching every address of a network can trip alarms on office and school networks
+            addView(android.widget.CheckBox(this@MainActivity).apply {
+                text = context.getString(R.string.conn_auto)
+                isChecked = link.autoSearch
+                setOnCheckedChangeListener { _, on -> link.autoSearch = on }
+            })
+            addView(TextView(context).apply {
+                text = context.getString(R.string.conn_auto_hint)
+                alpha = 0.7f
+            })
+        }
+        val reconnect = { stream.stop(); if (resumed) stream.start() }
+        AlertDialog.Builder(this)
+            .setTitle(context.getString(R.string.conn_title))
+            .setView(android.widget.ScrollView(this).apply { addView(body) })
+            .setPositiveButton(context.getString(R.string.conn_save)) { _, _ ->
+                val saved = link.setManualHosts(info.id, input.text.toString())
+                Toast.makeText(context, context.getString(if (saved == null) R.string.conn_invalid else R.string.conn_saved), Toast.LENGTH_LONG).show()
+                if (saved != null) reconnect()
+            }
+            .setNeutralButton(context.getString(R.string.conn_search)) { _, _ ->
+                Toast.makeText(context, context.getString(R.string.conn_searching), Toast.LENGTH_LONG).show()
+                Thread {
+                    val found = link.discover(info.id)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        Toast.makeText(context, if (found != null) context.getString(R.string.conn_found, found)
+                            else context.getString(R.string.conn_not_found), Toast.LENGTH_LONG).show()
+                        if (found != null) reconnect()
+                    }
+                }.start()
+            }
+            .setNegativeButton(context.getString(R.string.pair_negative), null)
+            .setOnDismissListener { hideSystemUi() }
+            .show()
+            .pairingButtons(context)
+            .also { it.getButton(AlertDialog.BUTTON_NEUTRAL)?.isAllCaps = false }
     }
 
     private fun pair(pairing: AgentLink.PairLink, context: Context) {
@@ -682,6 +767,31 @@ class MainActivity : Activity(), SensorEventListener {
         web.evaluateJavascript("window.onAndroidBack && window.onAndroidBack()", null)
     }
 
+    /** #1035: keeps every count for [logLastRun], and logs it by kind each time it passes the next mark. */
+    private fun checkFds() {
+        try {
+            val counts = FdCensus.take()
+            panelPreferences.edit().putString(FD_CENSUS_KEY, "${System.currentTimeMillis()} ${FdCensus.summary(counts)}").apply()
+            fdWatch.check(counts)?.let { Log.w("PhoneBox", "open file descriptors: $it") }
+        } catch (_: Throwable) {}
+    }
+
+    /** #1035: at each process start, says how the previous run ended and the last descriptor count it measured (kept until
+     *  a newer count replaces it, about a minute into this run). */
+    private fun logLastRun() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val am = getSystemService(ActivityManager::class.java)
+                am?.getHistoricalProcessExitReasons(packageName, 0, 1)?.firstOrNull()?.let {
+                    Log.i("PhoneBox", "previous run ended: reason ${it.reason}, ${it.description ?: "no description"}")
+                }
+            }
+            val saved = panelPreferences.getString(FD_CENSUS_KEY, null) ?: return
+            val at = saved.substringBefore(' ').toLongOrNull()
+            Log.i("PhoneBox", "last descriptor count${at?.let { " (" + java.util.Date(it) + ")" } ?: ""}: ${saved.substringAfter(' ')}")
+        } catch (_: Throwable) {}
+    }
+
     override fun onResume() {
         super.onResume()
         ClipboardService.sync(applicationContext) // Phone bridge: starts, stops or reconnects it to match the switch
@@ -696,6 +806,7 @@ class MainActivity : Activity(), SensorEventListener {
         standbyDismissKeyguard()
         web.onResume()
         web.evaluateJavascript("window.onAppPause && window.onAppPause(false)", null) // the panel catches up at once
+        link.searchesAutomatically = true // the automatic Wi-Fi search runs from here only, while the panel is on screen
         stream.start()
         // the phone's own music for the Now playing widget: told about every change while the panel is on screen, and
         // handed what is playing now (the page also asks once when it starts)
@@ -721,6 +832,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onPause() {
         resumed = false
+        link.searchesAutomatically = false
         PhoneMediaMonitor.onChange = null
         dictation.cancel(0) // the microphone is never left open behind another app or a dark screen
         sensors?.unregisterListener(this)
@@ -743,6 +855,7 @@ class MainActivity : Activity(), SensorEventListener {
         standbyUsbReceiver?.let { runCatching { unregisterReceiver(it) } }
         standbyScreenReceiver?.let { runCatching { unregisterReceiver(it) } }
         standbyProbes.shutdownNow()
+        fdChecks.shutdownNow()
         dictation.cancel(0)
         sensors?.unregisterListener(this)
         stream.stop()
@@ -855,6 +968,21 @@ class MainActivity : Activity(), SensorEventListener {
         if (!documentStartKey && url?.startsWith("$PANEL_ORIGIN/") == true)
             view.evaluateJavascript(panelBootstrap(), null)
     }
+
+    /**
+     * Sends the next alarm's showIntent, a PendingIntent of the app that set the alarm. From Android 14 the panel has
+     * to lend its own right to start an activity (it is in front, after a tap); without it Android may drop the start.
+     * False when that app cancelled it or the start failed in any other way (it runs on the UI thread, where an
+     * exception would end the panel), so the caller falls back to the Clock app's list.
+     */
+    private fun sendAlarmShowIntent(show: android.app.PendingIntent): Boolean = try {
+        if (Build.VERSION.SDK_INT >= 34) {
+            val options = android.app.ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+            show.send(this, 0, null, null, null, null, options.toBundle())
+        } else show.send()
+        true
+    } catch (_: Exception) { false } // CanceledException, or another app's intent refused (screen pinning…)
 
     inner class Bridge {
         private fun ok(key: String) = key == bridgeKey
@@ -1011,6 +1139,54 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         /**
+         * A row of the GitHub widget: opens that pull request in the phone's GitHub app, or its browser without one.
+         * The panel passes only the repository and number the agent reported, and the address is built here, so the
+         * page can open nothing but a pull request on github.com.
+         */
+        @JavascriptInterface
+        fun openGitHubPullRequest(key: String, repo: String, number: Int): Boolean {
+            if (!ok(key) || number <= 0 || !gitHubRepo.matches(repo) || repo.endsWith("/.") || repo.endsWith("/..")) return false
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/$repo/pull/$number"))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+            runOnUiThread {
+                // with screen pinning on, Android itself refuses to leave the panel; nothing to open is no error either
+                try { startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { }
+            }
+            return true
+        }
+
+        /**
+         * The phone's next alarm clock as {"at": epoch ms}, or "null" when none is set. This is the alarm the Clock app
+         * (or any app using AlarmManager.setAlarmClock) shows in the status bar; Android gives it to every app without a
+         * permission. It stays on the phone: the agent never sees it.
+         */
+        @JavascriptInterface
+        fun nextAlarm(key: String): String {
+            if (!ok(key)) return "null"
+            val next = (getSystemService(Context.ALARM_SERVICE) as? AlarmManager)?.nextAlarmClock ?: return "null"
+            return JSONObject().put("at", next.triggerTime).toString()
+        }
+
+        /**
+         * Opens the next alarm in the app that set it (its AlarmClockInfo.showIntent: the Clock app, Sleep as
+         * Android…), else the Clock app's alarm list; with [create] the Clock app's screen for a new alarm. The alarm
+         * itself stays that app's, so it rings even while the panel is closed or the computer is off.
+         */
+        @JavascriptInterface
+        fun openAlarms(key: String, create: Boolean): Boolean {
+            if (!ok(key)) return false
+            val show = if (create) null else (getSystemService(Context.ALARM_SERVICE) as? AlarmManager)?.nextAlarmClock?.showIntent
+            val intent = Intent(if (create) AlarmClock.ACTION_SET_ALARM else AlarmClock.ACTION_SHOW_ALARMS)
+            runOnUiThread {
+                if (show != null && sendAlarmShowIntent(show)) return@runOnUiThread
+                try { startActivity(intent) }
+                catch (_: android.content.ActivityNotFoundException) { Toast.makeText(this@MainActivity, R.string.no_clock_app, Toast.LENGTH_SHORT).show() }
+                catch (_: SecurityException) { } // screen pinning refusing to leave the panel: no error either
+            }
+            return true
+        }
+
+        /**
          * Screen pinning (lock task without a device owner): Home and Recents stay on the panel until it is unpinned
          * (Back + Overview held together, or turning the setting off). Android asks once to confirm.
          */
@@ -1028,6 +1204,12 @@ class MainActivity : Activity(), SensorEventListener {
         /** The computers this phone is paired with (for switching over Wi-Fi). */
         @JavascriptInterface
         fun pcs(key: String): String = if (ok(key)) link.pcsJson() else "[]"
+
+        /** Opens the connection settings: the computer's address on this network, typed or searched for. */
+        @JavascriptInterface
+        fun connectionSettings(key: String) {
+            if (ok(key)) runOnUiThread { showConnectionSettings() }
+        }
 
         /** Switches to another paired computer and reloads the panel from it. */
         @JavascriptInterface
@@ -1121,6 +1303,12 @@ class MainActivity : Activity(), SensorEventListener {
         private val NO_STORE = mapOf("Cache-Control" to "no-store")
         private const val PANEL_HEADER = "X-PhoneBox-Panel"
         private const val TIMEOUT_HEADER = "X-PhoneBox-Timeout"
+        /** Per process, so a recreated activity neither logs the same marks again nor eats the saved count (#1035). */
+        private val fdWatch = FdCensus.Watch()
+        private val lastRunLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+        /** The panel stream's longest wait between failed attempts (#1035); [AgentStream] starts at 2 s and doubles. */
+        const val PANEL_STREAM_RETRY_MAX_MS = 30_000L
+        private const val FD_CENSUS_KEY = "fd-census"
         private val READ_ONLY_IMAGES = setOf("/agent/api/art", "/agent/api/controls/radio-logo", "/agent/api/apps/icon", "/agent/api/discord/img", "/agent/api/shortcuts/icon",
             "/agent/api/steam/cover", "/agent/api/wallpaper")
         private val PASSED_HEADERS = setOf("content-security-policy", "x-content-type-options")

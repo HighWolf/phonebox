@@ -7,6 +7,38 @@ using Xunit;
 public class ConfigTests
 {
     [Fact]
+    public void UsbBatteryRemindersAreOptionalAndPublicWithoutPowerControls()
+    {
+        var old = Load("""{"charge":{"enabled":true,"min":35,"max":95,"entity":"switch.private_charger"}}""");
+        Assert.False(old.Charge.Reminders);
+        Assert.False(old.Charge.ReminderAutoDismiss);
+        Assert.True(old.Charge.Enabled);
+        Assert.Equal(35, old.Charge.Min);
+        Assert.Equal(95, old.Charge.Max);
+
+        var reminders = Load("""{"charge":{"reminders":true,"reminderAutoDismiss":true,"min":35,"max":95,"entity":"switch.private_charger"}}""");
+        var publicCharge = JsonSerializer.SerializeToElement(reminders.ToPublic(), ConfigStore.WriteOpts).GetProperty("charge");
+        Assert.False(publicCharge.GetProperty("enabled").GetBoolean());
+        Assert.True(publicCharge.GetProperty("reminders").GetBoolean());
+        Assert.True(publicCharge.GetProperty("reminderAutoDismiss").GetBoolean());
+        Assert.False(publicCharge.TryGetProperty("entity", out _));
+    }
+
+    [Theory]
+    [InlineData("""{"reminders":null,"reminderAutoDismiss":"true","min":35,"max":95}""", false, false)]
+    [InlineData("""{"reminders":{"value":true},"reminderAutoDismiss":true,"min":35,"max":95}""", false, true)]
+    [InlineData("""{"reminders":true,"reminderAutoDismiss":[true],"min":35,"max":95}""", true, false)]
+    public void InvalidReminderFlagsLeaveSavedConfigurationReadable(string charge, bool reminders, bool autoDismiss)
+    {
+        var config = Load($$$"""{"charge":{{{charge}}},"libreHardwareMonitorPort":18085}""");
+        Assert.Equal(reminders, config.Charge.Reminders);
+        Assert.Equal(autoDismiss, config.Charge.ReminderAutoDismiss);
+        Assert.Equal(35, config.Charge.Min);
+        Assert.Equal(95, config.Charge.Max);
+        Assert.Equal(18085, config.LibreHardwareMonitorPort);
+    }
+
+    [Fact]
     public void NullOrMissingSteamApiKeyKeepsStoredKeyButEmptyCanClearIt()
     {
         var proposed = JsonSerializer.Deserialize<AgentConfig>("{}", ConfigStore.ReadOpts)!;
@@ -565,6 +597,63 @@ public class ConfigTests
     public void ALocalNameThatCannotBeFoundHasNoAlternatives() =>
         Assert.Empty(HaAddress.Alternatives("http://nowhere.local:8123", _ => []));
 
+    [Fact]
+    public void ALocalNameThatIsNotFoundOnceKeepsTheAddressesFoundBefore()
+    {
+        var host = $"ha-{Guid.NewGuid():N}.local";
+        var t0 = new DateTime(2026, 11, 29, 12, 0, 0, DateTimeKind.Utc);
+        var answer = new[] { System.Net.IPAddress.Parse("192.168.1.10") };
+        Task<System.Net.IPAddress[]> Dns(string _) => Task.FromResult(answer);
+        Assert.Equal(["192.168.1.10"], HaAddress.Lookup(host, Dns, t0));
+        // ten minutes on, Windows answers with IPv6 only (or nothing): the phone keeps the address it has
+        answer = [System.Net.IPAddress.Parse("fe80::1")];
+        Assert.Equal(["192.168.1.10"], HaAddress.Lookup(host, Dns, t0.AddMinutes(11)));
+        // and the name is looked up again a minute later, with what it has now
+        answer = [System.Net.IPAddress.Parse("192.168.1.20")];
+        Assert.Equal(["192.168.1.10"], HaAddress.Lookup(host, Dns, t0.AddMinutes(11.5)));
+        Assert.Equal(["192.168.1.20"], HaAddress.Lookup(host, Dns, t0.AddMinutes(12.1)));
+    }
+
+    [Fact]
+    public void AnAddressNotFoundAgainIsKeptForSixHoursAtMost()
+    {
+        var host = $"ha-{Guid.NewGuid():N}.local";
+        var t0 = new DateTime(2026, 11, 29, 12, 0, 0, DateTimeKind.Utc);
+        var answer = new[] { System.Net.IPAddress.Parse("192.168.1.10") };
+        Task<System.Net.IPAddress[]> Dns(string _) => Task.FromResult(answer);
+        Assert.Equal(["192.168.1.10"], HaAddress.Lookup(host, Dns, t0));
+        // from now on every lookup fails: the address found at t0 is kept, but not past six hours from then,
+        // as DHCP may have given it to another device by that time
+        answer = [];
+        for (var m = 1.5; m < 6 * 60; m += 1.5) Assert.Equal(["192.168.1.10"], HaAddress.Lookup(host, Dns, t0.AddMinutes(m)));
+        // a failed lookup just before the limit leaves a cache entry that must not outlive the limit either
+        var host2 = $"ha-{Guid.NewGuid():N}.local";
+        answer = [System.Net.IPAddress.Parse("192.168.1.11")];
+        HaAddress.Lookup(host2, Dns, t0);
+        answer = [];
+        Assert.Equal(["192.168.1.11"], HaAddress.Lookup(host2, Dns, t0.AddMinutes(359.5)));
+        Assert.Empty(HaAddress.Lookup(host2, Dns, t0.AddMinutes(360.25)));
+        Assert.Empty(HaAddress.Lookup(host, Dns, t0.AddHours(6).AddMinutes(1)));
+        Assert.Empty(HaAddress.Lookup(host, Dns, t0.AddDays(7)));
+        // found again, it is kept again from then
+        answer = [System.Net.IPAddress.Parse("192.168.1.10")];
+        Assert.Equal(["192.168.1.10"], HaAddress.Lookup(host, Dns, t0.AddDays(7).AddMinutes(2)));
+    }
+
+    [Fact]
+    public void ALocalNameNeverFoundIsLookedUpAgainAfterAMinute()
+    {
+        var host = $"ha-{Guid.NewGuid():N}.local";
+        var t0 = new DateTime(2026, 11, 29, 12, 0, 0, DateTimeKind.Utc);
+        var calls = 0;
+        Task<System.Net.IPAddress[]> Dns(string _) { calls++; return Task.FromResult(Array.Empty<System.Net.IPAddress>()); }
+        Assert.Empty(HaAddress.Lookup(host, Dns, t0));
+        Assert.Empty(HaAddress.Lookup(host, Dns, t0.AddSeconds(30)));
+        Assert.Equal(1, calls);
+        Assert.Empty(HaAddress.Lookup(host, Dns, t0.AddMinutes(1.5)));
+        Assert.Equal(2, calls);
+    }
+
     // The dashboard widget signs in with Home Assistant's own sign-in: the phone gets the server's address, never the token.
     [Fact]
     public void TheDashboardWidgetNeverGetsTheToken()
@@ -653,6 +742,9 @@ public class LanTests
     [InlineData("/api/steam/launch", true)]
     [InlineData("/api/steam/library/x", false)]
     [InlineData("/api/steam/games", false)]
+    [InlineData("/api/slack", true)]
+    [InlineData("/api/slack/x", false)]
+    [InlineData("/api/slack/scopes", false)]
     [InlineData("/api/lyrics", true)]
     [InlineData("/api/lyrics/search", false)]
     [InlineData("/api/llamaswap", true)]
@@ -1039,6 +1131,36 @@ public class SharedProvidersConfigTests
     }
 
     [Theory]
+    // a widget without its own list follows the shared one
+    [InlineData("""{"type":"clock","options":{"status":true}}""", """["claude"]""", false)]
+    [InlineData("""{"type":"clock","options":{"status":true}}""", """["claude","antigravity"]""", true)]
+    [InlineData("""{"type":"clock","options":{"status":false}}""", """["antigravity"]""", false)]
+    [InlineData("""{"type":"quotas","options":{}}""", """["claude"]""", false)]
+    [InlineData("""{"type":"quotas","options":{}}""", """["antigravity"]""", true)]
+    [InlineData("""{"type":"codexbar","options":{}}""", """["antigravity"]""", true)]
+    [InlineData("""{"type":"quotaring","options":{"provider":"antigravity"}}""", """["claude"]""", true)]
+    [InlineData("""{"type":"quotaring","options":{"provider":"claude"}}""", """["antigravity"]""", false)]
+    // its own list wins
+    [InlineData("""{"type":"clock","options":{"status":true,"providers":["antigravity"]}}""", """["claude"]""", true)]
+    [InlineData("""{"type":"quotas","options":{"providers":["claude"]}}""", """["antigravity"]""", false)]
+    // a Smart Stack card follows the same way; disabled children do not enable polling
+    [InlineData("""{"type":"stack","options":{"widgets":[{"type":"quotas","enabled":true}]}}""", """["claude"]""", false)]
+    [InlineData("""{"type":"stack","options":{"widgets":[{"type":"quotas","enabled":true}]}}""", """["antigravity"]""", true)]
+    [InlineData("""{"type":"stack","options":{"widgets":[{"type":"quotas","enabled":false}]}}""", """["antigravity"]""", false)]
+    public void WidgetWithoutProvidersFollowsSharedListForAntigravity(string widget, string shared, bool antigravity)
+    {
+        var c = SavedConfig($$"""{"codexBar":{"providers":{{shared}}},"pages":[{"id":"p","title":"P","enabled":true,"widgets":[{{widget.Insert(1, "\"id\":\"w\",\"x\":0,\"y\":0,\"w\":6,\"h\":4,")}}]}]}""");
+        Assert.Equal(antigravity, c.ShowAntigravityQuota());
+    }
+
+    [Fact]
+    public void DisabledPageDoesNotEnableAntigravityQuotaPolling()
+    {
+        var c = SavedConfig("""{"codexBar":{"providers":["antigravity"]},"pages":[{"id":"p1","title":"P1","enabled":true,"widgets":[]},{"id":"p2","title":"P2","enabled":false,"widgets":[{"id":"w","type":"quotas","x":0,"y":0,"w":6,"h":4,"options":{}}]}]}""");
+        Assert.False(c.ShowAntigravityQuota());
+    }
+
+    [Theory]
     [InlineData("ai")]
     [InlineData("codexbar")]
     public void TemplatePagesFollowTheSharedList(string template)
@@ -1048,5 +1170,6 @@ public class SharedProvidersConfigTests
         var quotas = Assert.Single(c.Pages[0].Widgets!, w => w.Type == "quotas");
         Assert.Null(quotas.Opt("providers"));
         Assert.False(c.ShowGrokQuota());
+        Assert.False(c.ShowAntigravityQuota());
     }
 }

@@ -49,6 +49,8 @@ preview data and catalog entries do not replace those checks.
    A binding ID identifies the control; executable paths, arguments and credentials are not sent to the phone.
 3. Use **List device, monitor and MIDI IDs** to identify actual hardware. Discovery of some DDC/CI displays can take
    several seconds; refresh the list after discovery finishes. Unsupported monitor brightness displays as unavailable.
+   On Linux the displays come from KDE Plasma (6.2 or later): the same ones and levels as its own brightness slider,
+   through PowerDevil's `org.kde.ScreenBrightness` and `busctl`. Other desktops list none for now.
 4. Add a template or individual widgets under **Pages**, enable needed control permissions, then Save. Template
    creation does not install external applications or create executable bindings automatically.
 
@@ -124,7 +126,25 @@ volume, balance, microphone, push-to-talk, emergency mute, audio profiles and ou
 Linux has one default device per direction, so all three Windows roles follow it. Monitor sources and streams a
 module made (the loopbacks of a virtual mixer, a combine sink) are left out; virtual sinks (`module-null-sink`)
 are listed as outputs, so the channels of a virtual mixer such as
-[KORVEX Audio Console](https://github.com/mikicolmena/KORVEX-Audio-Console) (local, MIT) show up as faders. Level meters show no signal on Linux yet. On macOS, on Linux without `pactl`, and on Linux
+[KORVEX Audio Console](https://github.com/mikicolmena/KORVEX-Audio-Console) (local, MIT) show up as faders. Level meters
+on Linux are off by default: **Show sound levels on Linux** in the Control Deck
+settings turns them on (KDE Plasma shows the captures as microphone use, so it is a choice). They use `parec` (same
+package as `pactl`): while an enabled page holds a widget that draws meters
+(application mixer, application volume, device volume, channel balance, audio levels) and the phone's deck widgets ask
+for levels (the desktop settings page never does), one `parec` per output (the source listed as its monitor) and per
+playing application stream (`--monitor-stream`; a paused one gets 0) reads 8 kHz audio and keeps only the loudest
+sample of the last second, the same linear 0–1 peak Windows reports. Between state requests the meters move with
+`GET /api/controls/levels` (ids and peaks only, allowed over Wi-Fi like the state): the phone asks about ten times a
+second while a widget with meters is on the page on screen and the panel is in front, not on its night screen and not
+dimmed, and backs off after an error. Every phone shares one reading kept for 100 ms; on Linux it reads only the meters
+already running (the last 150 ms), so asking starts nothing. They stop about five seconds after the phone stops
+asking, at once when their output or stream goes away, and at most 32 run; a capture that ends at once is not retried
+for five seconds. Microphones are never read: an output without a listed monitor gets no meter, and the captures carry
+`node.dont-reconnect`, so PipeWire leaves them unlinked rather than moving them to the microphone when their output or
+application goes away. That property is PipeWire's, so meters start only when `pactl info` names a server "on
+PipeWire"; under PulseAudio itself no capture starts and the levels stay at 0. KDE Plasma still lists any monitor capture as "using the microphone" in its tray (as it does for
+other mixers' meters), so the indicator shows PhoneBox while the meters run. Ducking, which waits for signal on a
+microphone, does not start on Linux. On macOS, on Linux without `pactl`, and on Linux
 where `pactl` has not yet reached a sound server (PipeWire without pipewire-pulse), master volume/media controls
 remain available. Once `pactl` has answered, a sound server that stops answering shows the audio widgets as
 unavailable. On Linux/macOS soundboard/radio
@@ -133,7 +153,11 @@ actions use installed `ffplay`, `mpv`, `cvlc`/`vlc` (plus macOS `afplay` for loc
 APIs are available. Do not interpret cross-platform compilation as native feature parity.
 
 Listening is an explicit desktop opt-in and a user-started phone action. It streams default-output loopback PCM to the
-phone, stops when its widget leaves view, and allows at most two listeners. Enabling it does not reroute other apps.
+phone (on Linux the default output's monitor through `parec`, on PipeWire only, as 16-bit stereo; silence is not sent), stops when its widget leaves view, and allows at most two listeners. The agent streams only to a phone that shows a Listen to PC audio widget on an enabled page, and a slow phone gets the newest audio (old packets are dropped) rather than a growing delay. On Linux the opt-in is its own switch (`controls.linuxListening`, off by default), and KDE Plasma's tray shows the capture as microphone use. Enabling it does not reroute other apps.
+On Windows, **Settings › Control Deck › Output to listen to** can pick another playback device, for example a virtual
+cable (VB-Cable's `CABLE Input`) that applications play into, so their sound reaches the phone without the PC's
+speakers. If the chosen output is not there when listening starts, nothing is sent: the agent does not fall back to
+another one. If it goes away while listening, the phone hears silence until listening stops.
 Listening and all control requests retain existing USB/LAN authentication boundaries. Spotify sign-in and private task
 output are not exposed over LAN. Long control POSTs have a thirty-second phone timeout; after a submitted command
 loses its response, the app reports an unknown result rather than retrying a possibly non-idempotent action over Wi-Fi.

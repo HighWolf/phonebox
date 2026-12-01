@@ -1,9 +1,10 @@
 // PhoneBox desk panel: core, pages, navigation and data from the agent. The widgets live in widgets/*.js;
 // they import what they need from here, so this module must not run code that needs them while it loads
 // (the start section at the end runs after every module has loaded).
-import { designGrid, gridForViewport, placeWidget, portraitLayout, uprightPlace, UPRIGHT_COLS, UPRIGHT_ROWS, widgetsOnGrid } from './grid.js';
+import { designGrid, gridForViewport, hasUprightLayout, landscapePlace, placeWidget, portraitLayout, uprightPlace, UPRIGHT_COLS, UPRIGHT_ROWS, widgetsOnGrid } from './grid.js';
 import { W } from './registry.js';
 import './appearance.js';
+import { batteryReminder } from './battery-reminder.js';
 import { cached } from './widgets/helpers.js';
 import './widgets/basic.js';
 import './widgets/stack.js';
@@ -19,6 +20,8 @@ import './widgets/camera.js';
 import './widgets/spectrum.js';
 import './widgets/steam-library.js';
 import './widgets/lyrics.js';
+import './widgets/prayer-times.js';
+import './widgets/slack.js';
 
 // PhoneBox desk panel. Pages are grids of widgets, designed in the agent's settings page.
 // A phone is 12 × 6. A tablet keeps the 12 columns and adds rows, so the page holds more widgets.
@@ -62,8 +65,8 @@ export const ROWS = 6;
 export const $ = (id) => document.getElementById(id);
 // The native bridge (window.Android) is in every frame, sandboxed widgets included, so each call carries a key that only
 // the panel's own frames receive (MainActivity.bridgeKey). This wrapper adds it.
-const BRIDGE = ['battery', 'buzz', 'haptic', 'is24Hour', 'pcs', 'selectPc', 'forgetPc', 'setBrightness', 'setHomeScreen', 'setOrientation',
-  'setPinned', 'setVolumeKeys', 'setStandby', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneAudio', 'phoneVolume', 'phoneMute'];
+const BRIDGE = ['battery', 'buzz', 'haptic', 'is24Hour', 'pcs', 'connectionSettings', 'selectPc', 'forgetPc', 'setBrightness', 'setHomeScreen', 'setOrientation',
+  'setPinned', 'setVolumeKeys', 'setStandby', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'nextAlarm', 'openAlarms'];
 export const bridge = typeof Android === 'undefined' ? null : Object.fromEntries(BRIDGE.filter((m) => typeof Android[m] === 'function')
   .map((m) => [m, (...args) => Android[m](window.__phoneboxKey || '', ...args)]));
 // Live preview inside the agent's layout editor: the layout comes from the editor (unsaved), not from the agent.
@@ -107,6 +110,11 @@ export let lastUserTouch = 0;     // last real touch or key (rules wait a while 
 export let wakeUntil = 0;
 export let rulesPaused = null;    // unix ms until which the agent's rules are paused
 export let nightOn = null;
+let refreshBatteryReminder;
+// AOD (#859): the night screen turned on by hand from the overview and kept until it is turned off, with a weather line.
+// Only on the phone: kept in the WebView's storage, and a storage that can't be read means off.
+export let aodOn = !PREVIEW && store.get('aod', false) === true;
+let aodExitTimer = 0;
 export let evSeq = null;          // last event seq the agent reported in a state (notifications, page switches…)
 let evReplay = false;             // the agent restarted: the next poll replays the events it kept (from 0)
 let evGen = 0;                    // bumped when a restart arms evReplay, so an answer already in flight cannot disarm a newer one
@@ -255,6 +263,7 @@ export function en(text) {
 const ICONS = {
   x: 'M18 6 6 18M6 6l12 12',
   hourglass: 'M5 22h14M5 2h14M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2',
+  wifi: 'M12 20h.01M2 8.82a15 15 0 0 1 20 0M5 12.859a10 10 0 0 1 14 0M8.5 16.429a5 5 0 0 1 7 0',
   wifiOff: 'M8.5 16.5a5 5 0 0 1 7 0M2 8.82a15 15 0 0 1 4.17-2.65M10.66 5c4.01-.36 8.14.9 11.34 3.76M16.85 11.25a10 10 0 0 1 2.22 1.68M5 13a10 10 0 0 1 5.24-2.76M12 20h.01M2 2l20 20',
   warn: 'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01',
   check: 'M20 6 9 17l-5-5',
@@ -699,12 +708,12 @@ export async function loadWeather(force = false) {
   else if (D.weather && unit !== unitShown) emit('weather');
   unitShown = unit;
   if (!force && cached && cached.key === key && Date.now() - cached.at < 14 * 60_000) return;
-  // only while a page shows the weather (PRIVACY.md): no widget, no request with the location;
+  // only while a page shows the weather or AOD is on (PRIVACY.md): no widget, no request with the location;
   // also wait for the first agent config when no cached config exists, so FALLBACK_PAGES never leaks default coordinates
-  if (!anyNeeds('weather') || (!PREVIEW && cfgVersion === null && !store.get('cfg', null))) return;
+  if (!(anyNeeds('weather') || aodWeatherWanted()) || (!PREVIEW && cfgVersion === null && !store.get('cfg', null))) return;
   try {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-      '&current=temperature_2m,apparent_temperature,weather_code,is_day' +
+      '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day' +
       '&hourly=temperature_2m,weather_code,precipitation_probability,is_day' +
       '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,daylight_duration,uv_index_max' +
       '&timezone=auto&forecast_days=7' + (wxModel() ? '&models=' + wxModel() : '');
@@ -727,7 +736,8 @@ export async function loadWeather(force = false) {
   }
 }
 
-export function wxLines() {
+/** The forecast as lines of text; humidity only where a widget asks for it (#977). */
+export function wxLines({ humidity = false } = {}) {
   const w = D.weather;
   if (!w || !w.current) return null;
   const c = w.current, d = w.daily || {};
@@ -740,19 +750,22 @@ export function wxLines() {
   const apparent = wxDeg(c.apparent_temperature);
   const feelsLike = t('wx.feelsLike', { deg: apparent })
     .replace(`\u2068${apparent}\u2069°`, () => isolate(apparent + '°'));
+  // nothing at all without a value (a forecast cached before the field was asked for), never "--" or NaN
+  const rh = c.relative_humidity_2m;
+  const wet = humidity && Number.isFinite(rh) ? ' · ' + isolate(`💧 ${Math.round(rh)}%`) : '';
   return {
     icon: wxIcon(c.weather_code, c.is_day),
     temp: wxDeg(c.temperature_2m) + '°',
     desc: `${desc} · ${cfg.weather?.city || ''}`,
-    range: (hi != null ? isolate(`↑${hi}° ↓${lo}°`) + ' · ' : '') + feelsLike,
+    range: (hi != null ? isolate(`↑${hi}° ↓${lo}°`) + ' · ' : '') + feelsLike + wet,
   };
 }
 
-export function wxBlock() {
+export function wxBlock(opts = {}) {
   const e = h('div', 'wx', h('span', 'wx-icon', '·'), h('span', 'wx-temp', '--°'),
     h('div', 'wx-meta', h('span', 'wx-desc', t('w.loading')), h('span', 'wx-range muted')));
   e.update = () => {
-    const l = wxLines();
+    const l = wxLines(opts);
     if (!l) {
       // no forecast: clear the last one too, so an old temperature never sits next to the new message
       e.querySelector('.wx-icon').textContent = '·';
@@ -1178,6 +1191,16 @@ export function prRow(p, mine) {
   row.append(h('span', 'rp', `${p.repo.split('/')[1]}#${p.number}`), h('span', 'tt', p.title));
   if (mine && (p.review === 'APPROVED' || p.review === 'CHANGES_REQUESTED'))
     row.appendChild(h('span', 'rv ' + p.review, p.review === 'APPROVED' ? 'approved' : 'changes'));
+  // a tap opens the pull request on the phone; only the app can (a browser panel has no bridge), and the address is
+  // built by the app from the repository and number
+  if (bridge?.openGitHubPullRequest && !PREVIEW && p.repo && p.number > 0) {
+    const open = () => { haptic(); bridge.openGitHubPullRequest(p.repo, p.number); };
+    row.classList.add('link');
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.addEventListener('click', open);
+    row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+  }
   return row;
 }
 
@@ -1487,14 +1510,21 @@ export function renderApproval() {
     const countdown = Math.max(0, Math.min(60, cfg.opencode?.alwaysCountdownSec ?? 10));
     if (countdown > 0 && a.kind !== 'question' && a.always) startAlwaysCountdown(countdown); else stopAlwaysCountdown();
   }
-  // A question from Claude is answered at the PC (the terminal shows it); the phone only tells you it is waiting.
-  // OpenCode questions carry their answers, so the phone can send the pick — or a typed answer when allowed.
+  // A question that carries its answers (OpenCode's, or Claude Code's with "Answer Claude Code's questions on the phone"
+  // on) lets the phone send the pick — or a typed answer when allowed. Any other question is answered at the PC; the phone
+  // only tells you it is waiting.
   const asking = a.kind === 'question';
   const options = asking && Array.isArray(a.options) ? a.options : [];
   $('apAllow').hidden = $('apDeny').hidden = asking;
   // "Got it" is for questions answered at the PC (Claude's, or OpenCode forms with nothing to tap); a card that
   // carries its own answers answers them right here, so the extra button would only crowd the row.
-  $('apSkip').hidden = !asking || options.length > 0 || !!a.custom;
+  // A reply card (a finished Claude Code turn) keeps its text field and offers Done next to it, which ends the turn
+  // at once instead of at the end of the countdown.
+  const reply = asking && !!a.reply;
+  $('apSkip').hidden = !asking || (!reply && (options.length > 0 || !!a.custom));
+  // the key too, so a language change while the card is up keeps the right label
+  $('apSkip').dataset.i18n = reply ? 'panel.done' : 'panel.gotIt';
+  $('apSkip').textContent = t($('apSkip').dataset.i18n);
   // "Always allow" comes with OpenCode prompts (OpenCode saves the pattern for the project); the other agents have no
   // such answer and keep their two buttons. Three buttons are tighter: the countdown steps aside while the third shows.
   $('apAlways').hidden = asking || !a.always;
@@ -1543,7 +1573,7 @@ export function renderApproval() {
   tickApproval();
 }
 
-// Agent questions (OpenCode forms): one button per answer. Built only when the card changes, so the five-second list
+// Agent questions (OpenCode forms, Claude Code questions): one button per answer. Built only when the card changes, so the five-second list
 // poll never rebuilds the buttons mid-tap or disturbs the typed answer.
 function renderChoices(a) {
   const wrap = $('apChoices');
@@ -1602,7 +1632,9 @@ export function tickApproval() {
     const s = Math.max(0, Math.ceil(ms / 1000));
     return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
   };
-  $('apTime').textContent = a.kind === 'question' ? t('panel.answerInTerminal')
+  // a question that offers its choices here is answered here (an answer at the PC removes the card): no terminal line
+  const choices = Array.isArray(a.options) && a.options.length > 0;
+  $('apTime').textContent = a.kind === 'question' ? (a.reply || choices ? '' : t('panel.answerInTerminal'))
     : left > 0 ? t('panel.askedInTerminalIn', { time: mmss(left) })
     : t('panel.askingInTerminal');
   if (left <= 0 && !lockedCard()) {
@@ -1654,7 +1686,7 @@ export async function decide(decision, value, label) {
     const q = value === undefined ? `decision=${decision}` : `decision=answer&value=${encodeURIComponent(value)}`;
     await api(`/approvals/${encodeURIComponent(a.id)}?${q}`, 'POST', 4000);
     accepted = true;
-    if (decision === 'skip') toast(t('panel.questionWaiting'), 'warn');
+    if (decision === 'skip') { if (!a.reply) toast(t('panel.questionWaiting'), 'warn'); }
     else if (decision === 'answer') toast(t('panel.answered', { answer: label || value || '' }), 'ok');
     else toast(t(decision === 'allow' ? 'panel.allowedTool' : decision === 'always' ? 'panel.allowedAlways' : 'panel.deniedTool', { tool: a.tool }), decision === 'deny' ? 'err' : 'ok');
   } catch (_) { toast(t('panel.alreadyAnswered'), 'warn'); }
@@ -1790,10 +1822,10 @@ export function handleEvent(e) {
   else if (e.kind === 'reload') location.reload();
 }
 
-export const WIDGET_ICONS = { camera: '📹', dictate: '🎙️', spectrum: '📶', 'app-console': '🎛️', discord: '💬', 'discord-bar': '🔊', steam: '👥', 'steam-activity': '🔔', rules: '⚡', chargecare: '🔋', nextup: '⏭️', moon: '🌙', wordclock: '🔤', clock: '🕒', weather: '⛅', forecast: '🌦️', media: '🎵', lyrics: '🎤', stat: '📈', gauge: '⏲️', chart: '📊', meters: '💾', gpu: '🎮', quotas: '✳️', sessions: '🤖', 'llama-swap': '🦙',
+export const WIDGET_ICONS = { camera: '📹', dictate: '🎙️', spectrum: '📶', 'app-console': '🎛️', discord: '💬', 'discord-bar': '🔊', steam: '👥', 'steam-activity': '🔔', slack: '💼', rules: '⚡', chargecare: '🔋', nextup: '⏭️', moon: '🌙', wordclock: '🔤', clock: '🕒', weather: '⛅', forecast: '🌦️', media: '🎵', lyrics: '🎤', stat: '📈', gauge: '⏲️', chart: '📊', meters: '💾', gpu: '🎮', quotas: '✳️', sessions: '🤖', 'llama-swap': '🦙',
   github: '🐙', processes: '⚙️', shortcuts: '🎛️', button: '🔘', worldclock: '🌍', calendar: '📅', pomodoro: '🍅', focushistory: '📈', countdown: '⏳', note: '📝', command: '💻',
-  push: '📡', mqtt: '🛰️', inbox: '📬', label: '🔤', analog: '🕰️', progress: '📆', stopwatch: '⏱️', timer: '⏲️', counter: '🔢', breathe: '🫁', quote: '💬',
-  checklist: '✅', battery: '🔋', topprocs: '🔥', quotaring: '🎯', volume: '🔊', sun: '🌅', air: '🍃', hackernews: '📰', hadash: '🏡', feeds: '🗞️', photos: '🖼️', exchange: '💱', crypto: '🪙', image: '🖼️', pcswitch: '🖥️', pagebuttons: '🧭', 'plex-queue': '🎛️', 'plex-playlists': '🎶' };
+  push: '📡', mqtt: '🛰️', inbox: '📬', label: '🔤', analog: '🕰️', progress: '📆', stopwatch: '⏱️', timer: '⏲️', alarm: '⏰', counter: '🔢', breathe: '🫁', quote: '💬',
+  checklist: '✅', battery: '🔋', topprocs: '🔥', quotaring: '🎯', volume: '🔊', sun: '🌅', air: '🍃', 'prayer-times': '🕌', hackernews: '📰', hadash: '🏡', feeds: '🗞️', photos: '🖼️', exchange: '💱', crypto: '🪙', image: '🖼️', pcswitch: '🖥️', pagebuttons: '🧭', 'plex-queue': '🎛️', 'plex-playlists': '🎶' };
 
 // ================================================================= pages
 export const pager = $('pager');
@@ -1801,12 +1833,27 @@ export let pages = [];       // enabled pages
 export let mounted = [];     // { pi, def, inst, ctx, dirty }
 export let layoutKey = '';
 export let curPage = 0;
+// true until the panel first leaves the page it opened on (see buildLayout)
+let openedOnHome = true;
 let lastHour12 = null;
 
 export const isPortrait = () => window.innerHeight > window.innerWidth * 1.05;
 
 // Settings › Display › More rows on a tablet. Off by default, so an arranged tablet keeps its 12 × 6 pages.
 const gridOptions = () => ({ tabletRows: cfg.display?.tabletRows === true });
+
+function pageLayout(page, viewport, designed) {
+  if (!viewport.portrait) return {
+    cols: designed.cols, rows: designed.rows,
+    at: (w) => landscapePlace(w) && placeWidget(w, designed.cols, designed.rows),
+  };
+  if (hasUprightLayout(page, (w) => !!W[w.type])) return {
+    cols: UPRIGHT_COLS, rows: UPRIGHT_ROWS, at: uprightPlace,
+  };
+  // Automatic upright uses the landscape sizes, including widgets intentionally left off landscape.
+  const packed = portraitLayout(widgetsOnGrid(page.widgets, designed.cols, designed.rows), viewport.cols);
+  return { cols: viewport.cols, rows: packed.rows, at: (w) => packed.pos.get(w) };
+}
 
 export function buildLayout() {
   const enabled = (cfg.pages || []).filter((p) => p.enabled !== false && Array.isArray(p.widgets));
@@ -1817,9 +1864,10 @@ export function buildLayout() {
   document.documentElement.style.setProperty('--pb-cols', String(designed.cols));
   document.documentElement.style.setProperty('--pb-rows', String(designed.rows));
   const h12 = hour12();
-  // the active language belongs in the key: the widgets render their texts once, when they are created; so does the
-  // Home Assistant address, which the dashboard widget reads once
-  const key = JSON.stringify([next, cfg.shortcuts, cfg.homeAssistant, cfg.display?.showSeconds, cfg.display?.hour12, h12, cfg.display?.appearance, viewport.cols, viewport.rows, designed.cols, designed.rows, portrait, I18n?.getLang()]);
+  // the active language belongs in the key: the widgets render their texts once, when they are created. Of the Home
+  // Assistant address only the address itself: the dashboard widget reads the other addresses to try (.local names,
+  // looked up again on the computer every few minutes) on each check, so a change there keeps an open dashboard loaded
+  const key = JSON.stringify([next, cfg.shortcuts, cfg.homeAssistant?.url, cfg.display?.showSeconds, cfg.display?.hour12, h12, cfg.display?.appearance, viewport.cols, viewport.rows, designed.cols, designed.rows, portrait, I18n?.getLang()]);
   if (key === layoutKey) return;
   layoutKey = key;
   lastHour12 = h12;
@@ -1838,21 +1886,17 @@ export function buildLayout() {
   pages.forEach((p, pi) => {
     const grid = h('div', 'grid');
     const pageAppearance = PhoneBoxAppearance.resolve(cfg.display?.appearance, p.appearance);
-    // Upright, pack only the widgets this screen's landscape grid shows, so a phone leaves out tablet-only rows
-    // while a tablet held upright keeps them.
-    // A page arranged for upright in the editor (Settings › Pages › Upright) keeps its own places there. One whose
-    // widgets have no usable upright place (replaced from a template, say) packs automatically instead of drawing nothing.
-    const own = portrait && p.upright === true && p.widgets.some((w) => W[w.type] && uprightPlace(w));
-    const pl = portrait && !own ? portraitLayout(widgetsOnGrid(p.widgets, designed.cols, designed.rows), viewport.cols) : null;
-    if (pl) { grid.style.gridTemplateColumns = `repeat(${viewport.cols}, minmax(0, 1fr))`; grid.style.gridTemplateRows = `repeat(${pl.rows}, minmax(0, 1fr))`; }
-    if (own) { grid.style.gridTemplateColumns = `repeat(${UPRIGHT_COLS}, minmax(0, 1fr))`; grid.style.gridTemplateRows = `repeat(${UPRIGHT_ROWS}, minmax(0, 1fr))`; }
+    const layout = pageLayout(p, viewport, designed);
+    if (portrait) {
+      grid.style.gridTemplateColumns = `repeat(${layout.cols}, minmax(0, 1fr))`;
+      grid.style.gridTemplateRows = `repeat(${layout.rows}, minmax(0, 1fr))`;
+    }
     let glass = false;
     for (const w of p.widgets) {
       const def = W[w.type];
       if (!def) continue;
-      // not upright: the grid the CSS draws (--pb-rows), which on a nearly square screen can differ from the viewport's
-      const at = own ? uprightPlace(w) : pl ? pl.pos.get(w) : placeWidget(w, designed.cols, designed.rows);
-      if (!at) continue; // a widget on a tablet-only row stays off a phone, one left off the upright layout off that
+      const at = layout.at(w);
+      if (!at) continue;
       const box = h('div', `w w-${w.type}${def.bare ? ' bare' : ' card'}`);
       const appearance = PhoneBoxAppearance.resolve(cfg.display?.appearance, p.appearance, w.appearance);
       box.style.gridArea = `${at.y + 1} / ${at.x + 1} / span ${at.h} / span ${at.w}`;
@@ -1885,7 +1929,12 @@ export function buildLayout() {
     sec.dataset.id = p.id;
     pager.appendChild(sec);
   });
-  const idx = Math.max(0, pages.findIndex((p) => p.id === prevId));
+  // a new layout keeps the page that was showing; the first one (the app just opened), or one without that page, starts
+  // on the home page (this device's own, else the one for all devices), the page the idle return and Back key go to.
+  // Until the panel leaves the page it opened on, a new layout goes to the home page too: the first one is built from
+  // the cached settings, and the agent's may name another home page
+  const kept = openedOnHome ? -1 : pages.findIndex((p) => p.id === prevId);
+  const idx = kept >= 0 ? kept : homeIndex();
   if (pagePaused && (pages.length < 2 || (pausedPageId && pages[idx]?.id !== pausedPageId))) {
     pagePaused = false;
     pausedPageId = null;
@@ -1905,10 +1954,11 @@ export function runUpdate(m, kind, background = false) {
 }
 
 /** Delivers fresh data to the widgets on the visible pages; the others catch up when they come into view. */
-export function emit(kind) {
+export function emit(kind, alarmsOnly = false) {
   const act = activeSet();
   for (const m of mounted) {
     if (!m.def.needs.includes(kind)) continue;
+    if (alarmsOnly) { if (m.def.always && kind === 'tick') runUpdate(m, kind, true); continue; }
     // alarms (timer, pomodoro) must go off on whatever page is showing, so those widgets get every tick
     if (act.has(m.pi)) runUpdate(m, kind);
     else if (m.def.always && kind === 'tick') runUpdate(m, kind, true);
@@ -2155,10 +2205,19 @@ export function updateDots() {
 }
 
 export let snapTimer = 0;
+// The page goPage() takes the pager to, for a moment (a smooth scroll lands a little later). Any other page change is a
+// swipe, and counts as a touch for the idle timer (#1015): a swipe that starts on a Custom HTML widget scrolls the pager
+// natively while its pointer and touch events stay inside the widget's frame, so the panel's own listeners never see it.
+let goingTo = null; // { page, until }
+/** A touch inside a Custom HTML widget's frame (#1015), which the panel's own listeners never see. Like the frame's
+ *  phonebox.goto(), it only restarts the idle timer, so a widget's page can do no more with it than it already could. */
+export function noteFrameTouch() { lastTouch = Date.now(); }
 /** The width of one page: the pager's, which a docked side page bar makes narrower than the window. */
 const pageWidth = () => pager.clientWidth || window.innerWidth;
 export function goPage(i, instant = false) {
   i = Math.max(0, Math.min(pages.length - 1, i));
+  // only a move to another page: staying put (a resize, the current page's tile) must leave no mark behind
+  goingTo = i !== curPage ? { page: i, until: Date.now() + 1500 } : null;
   if (curPage >= 0 && i !== curPage && pagePaused) setPagePaused(false, { feedback: false, resume: false });
   if (!instant) { pager.scrollTo({ left: i * pageWidth(), behavior: 'smooth' }); return; }
   // scroll-snap-stop: always would stop a programmatic jump at the next page, so snapping is paused for the jump.
@@ -2449,6 +2508,11 @@ export function onScroll() {
   if (p === curPage) return;
   const prev = curPage;
   curPage = p;
+  // a smooth goPage() over several pages passes the ones between: they are still its move, until it lands or runs out
+  const going = !!goingTo && Date.now() < goingTo.until;
+  if (!going || goingTo.page === p) goingTo = null;
+  if (!going && prev >= 0) lastTouch = Date.now(); // a swipe (#1015); the panel's own switches leave the idle timer alone
+  if (prev >= 0) openedOnHome = false;
   if (prev >= 0 && pagePaused) setPagePaused(false, { feedback: false, resume: false });
   updateDots();
   flashTitle();
@@ -2465,7 +2529,7 @@ export function openOverview() {
   const tile = (p, i) => {
     const g = designGrid(window.innerWidth, window.innerHeight, gridOptions());
     const map = h('div', 'ov-map', p.widgets.flatMap((w) => {
-      const at = placeWidget(w, g.cols, g.rows);
+      const at = landscapePlace(w) && placeWidget(w, g.cols, g.rows);
       if (!at) return [];
       const b = h('span', null, emo(WIDGET_ICONS[w.type] || '◻'));
       b.style.gridArea = `${at.y + 1} / ${at.x + 1} / span ${at.h} / span ${at.w}`;
@@ -2480,11 +2544,16 @@ export function openOverview() {
   };
   $('ovGrid').replaceChildren(...pages.map(tile));
   renderRulesBtn();
+  renderAodBtn();
   // the phone's own Phone bridge screen (clipboard sharing with a Mac): only inside the Android app, and only when the agent
   // says it has a bridge (macOS). A Windows or Linux agent, or one from before the bridge, sends no such flag: no button.
   const ob = $('ovBridge');
   ob.hidden = PREVIEW || !bridge?.openBridge || cfg.bridge?.supported !== true;
   ob.replaceChildren(icon('smartphone', 'm'), t('s.bridge.title'));
+  // the computer's address on this Wi-Fi: typed, or searched for (only inside the Android app)
+  const oc = $('ovConn');
+  oc.hidden = PREVIEW || !bridge?.connectionSettings;
+  oc.replaceChildren(icon('wifi', 'm'), t('status.wiFi'));
   // several paired computers: switch between them here (a USB cable always wins)
   const pcs = pairedPcs();
   $('ovPcs').replaceChildren(...(pcs.length > 1 ? pcs.map((pc) => {
@@ -2510,7 +2579,11 @@ export function switchPc(pc) {
 export function closeOverview() { $('overview').hidden = true; }
 $('overview').addEventListener('click', closeOverview);
 $('ovRules').addEventListener('click', (e) => { e.stopPropagation(); toggleRulesPause(); });
+$('ovAod').addEventListener('click', (e) => { e.stopPropagation(); haptic(); setAod(!aodOn); });
+$('nAodExit').addEventListener('click', (e) => { e.stopPropagation(); setAod(false); });
+document.body.classList.toggle('aod', aodOn);
 $('ovBridge').addEventListener('click', (e) => { e.stopPropagation(); haptic(); closeOverview(); bridge?.openBridge?.(); });
+$('ovConn').addEventListener('click', (e) => { e.stopPropagation(); haptic(); closeOverview(); bridge?.connectionSettings?.(); });
 
 let dotsHoldTimer = 0, dotsHoldStart = null, heldDots = false;
 // ---- the page bar: the dots shown as buttons with each page's icon and name (Settings › Display › Page navigation)
@@ -2724,14 +2797,34 @@ function finishSwipe(x, y) {
   const dt = Date.now() - swipeStartTime;
 
   if (dt < 700 && Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-    if (dx < 0 && swipeStartPage === pages.length - 1 && curPage === pages.length - 1) {
-      haptic();
-      goPage(0, true);
-    } else if (dx > 0 && swipeStartPage === 0 && curPage === 0) {
-      haptic();
-      goPage(pages.length - 1, true);
-    }
+    if (dx < 0 && swipeStartPage === pages.length - 1 && curPage === pages.length - 1) wrapTo(0, 1);
+    else if (dx > 0 && swipeStartPage === 0 && curPage === 0) wrapTo(pages.length - 1, -1);
   }
+}
+
+let wrapping = false;
+/**
+ * The jump from one end to the other (dir 1: last to first, -1: first to last). A smooth scroll would rewind across
+ * every page, so the jump stays instant, and the page slides out and the other one in, in the swipe's direction, so it
+ * doesn't look like a cut (#956). No slide with reduced motion.
+ */
+function wrapTo(i, dir) {
+  if (wrapping) return;
+  haptic();
+  if (typeof pager.animate !== 'function' || matchMedia('(prefers-reduced-motion: reduce)').matches) { goPage(i, true); return; }
+  wrapping = true;
+  const at = (s) => `translateX(${s * 8}%)`;
+  // forwards, so the old page stays out of view until the new one starts to come in
+  const out = pager.animate([{ transform: 'none', opacity: 1 }, { transform: at(-dir), opacity: 0 }],
+    { duration: 120, easing: 'ease-in', fill: 'forwards' });
+  const swap = () => {
+    goPage(i, true);
+    const back = pager.animate([{ transform: at(dir), opacity: 0 }, { transform: 'none', opacity: 1 }],
+      { duration: 180, easing: 'ease-out' });
+    out.cancel();
+    back.finished.catch(() => {}).finally(() => { wrapping = false; });
+  };
+  out.finished.then(swap, swap);
 }
 
 pager.addEventListener('touchend', (e) => {
@@ -2773,9 +2866,11 @@ function isTouching(now = Date.now()) {
   for (const [id, at] of activeTouchMap) if (now - at >= TOUCH_STALE_MS) activeTouchMap.delete(id);
   return activePointers.size > 0 || activeTouchMap.size > 0;
 }
-const extendWake = (now = Date.now()) => { wakeUntil = Math.max(wakeUntil, now + WAKE_MS); };
+// In AOD a touch must not lift the night screen: only an alert's wake does (it sets wakeUntil itself).
+const extendWake = (now = Date.now()) => { if (aodOn && nightOn) return; wakeUntil = Math.max(wakeUntil, now + WAKE_MS); };
 
 function wakeFromNight(now = Date.now()) {
+  if (aodOn && nightOn) { showAodExit(); return; }
   extendWake(now);
   if (darkRoom) {
     darkRoom = false;
@@ -2932,7 +3027,64 @@ export function setNight(on) {
   if (on === nightOn) return;
   nightOn = on;
   document.body.classList.toggle('night', on);
+  refreshBatteryReminder?.();
   applyBrightness(true);
+}
+
+/** Turns AOD on (the night screen now, until turned off) or off (back to the page, like a tap on the night screen). */
+export function setAod(on) {
+  aodOn = !PREVIEW && on;
+  store.set('aod', aodOn);
+  document.body.classList.toggle('aod', aodOn);
+  clearTimeout(aodExitTimer);
+  $('nAodExit').hidden = true;
+  if (aodOn) {
+    closeOverview();
+    wakeUntil = 0;
+    setNight(true);
+    renderAodWeather();
+    loadWeather();
+  } else if (nightOn) wakeFromNight();
+  renderAodBtn();
+}
+
+/** A timer or Pomodoro going off under AOD lights the screen for a minute, like a permission prompt; then AOD comes back.
+ *  One that goes off while the screen is already lit gets its full minute too, and a longer wake is never cut short. */
+export function alarmWake() {
+  if (!aodOn) return;
+  wakeUntil = Math.max(wakeUntil, Date.now() + 60_000);
+  setNight(false);
+}
+
+// A tap in AOD shows the way out for a few seconds instead of waking the page, so a hand on the desk can't end it.
+function showAodExit() {
+  const b = $('nAodExit');
+  b.hidden = false;
+  clearTimeout(aodExitTimer);
+  aodExitTimer = setTimeout(() => { b.hidden = true; }, 5000);
+}
+
+// AOD's weather line needs a place: without one it is neither shown nor asked for (PRIVACY.md).
+function aodWeatherWanted() {
+  const w = cfg.weather;
+  return aodOn && !!w?.city && Number.isFinite(w.lat) && Number.isFinite(w.lon);
+}
+
+// The weather line under the night clock, only in AOD and only with a place set; no forecast, no line (never an error).
+function renderAodWeather() {
+  const l = aodWeatherWanted() ? wxLines() : null;
+  const el = $('nWx');
+  el.hidden = !l;
+  if (l) el.replaceChildren(h('span', 'nwx-icon', emo(l.icon)), h('span', 'nwx-temp', l.temp), h('span', 'nwx-desc', l.desc));
+}
+
+function renderAodBtn() {
+  const b = $('ovAod');
+  if (!b) return;
+  b.hidden = PREVIEW;
+  b.classList.toggle('on', aodOn);
+  b.title = t('panel.aodHint');
+  b.replaceChildren(icon('moon', 'm'), t('panel.aod'));
 }
 let unreachableSince = 0;
 
@@ -2946,14 +3098,15 @@ function reconcileUnreachableNight(now = new Date()) {
   const dark = darkRoom && cfg.display?.nightWhenDark === true;
   // a running rule can hold the night screen up (its "night" action): the agent's active list carries ids only, so match them against cfg.rules
   const ruleNight = (D.state?.rules || []).some((id) => (cfg.rules || []).some((r) => r.id === id && r.then === 'night'));
-  setNight((isNight(now) || dark || unreachable || ruleNight) && Date.now() > wakeUntil && !isTouching());
+  setNight(aodOn ? Date.now() > wakeUntil
+    : (isNight(now) || dark || unreachable || ruleNight) && Date.now() > wakeUntil && !isTouching());
 }
 /**
  * Before widgets are built: a timer that ran out while the panel was closed rings during the build, so the night
  * screen must already be on if the schedule says so (nightOn is null at start, and new settings may move the night).
  * Only ever turns night on; tick() keeps the state up to date as before, so the day is unchanged.
  */
-function nightBeforeBuild() { if (isNight(new Date()) && Date.now() > wakeUntil) setNight(true); }
+function nightBeforeBuild() { if ((aodOn || isNight(new Date())) && Date.now() > wakeUntil) setNight(true); }
 
 // ---------------------------------------------------------------- phone sensors
 // Room light (lux) and proximity come from the Android shell. Brightness can follow the room, the night screen can
@@ -3000,7 +3153,7 @@ const NIGHT_SHIFT = [[0, 0], [4, -3], [-4, 3], [3, 4], [-4, -2], [2, -4], [-2, 2
 const SHIFT_MS = 120_000;
 let shiftStep = -1;
 let lastWake = Date.now();
-let dimmed = false;
+export let dimmed = false;
 
 /** Something happened that the user should see: brighten a dimmed panel and restart its idle time. */
 export function undim() {
@@ -3008,6 +3161,7 @@ export function undim() {
   if (!dimmed) return;
   dimmed = false;
   document.body.classList.remove('dimmed');
+  refreshBatteryReminder?.();
 }
 
 // The dark layer keeps catching this touch until the finger lifts, so the widget under it is not pressed.
@@ -3045,6 +3199,7 @@ export function applyBurnIn() {
   if (dim !== dimmed) {
     dimmed = dim;
     document.body.classList.toggle('dimmed', dim);
+    refreshBatteryReminder?.();
   }
 }
 
@@ -3055,6 +3210,7 @@ export function tick() {
   const now = new Date();
   $('nClock').textContent = fmtNightClock(now);
   $('nDate').textContent = now.toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' });
+  if (aodOn && nightOn) renderAodWeather();
   const nowMs = now.getTime();
   const touching = isTouching(nowMs);
   if (touching) { lastTouch = lastUserTouch = nowMs; extendWake(nowMs); }
@@ -3068,6 +3224,8 @@ export function tick() {
   document.body.classList.toggle('controls-top', cfg.display?.controlsTop === true);
   applyPageBar();
   if (!nightOn) { emit('tick'); updatePhotoBg(); }
+  // AOD can stay up for hours: a timer or Pomodoro set before it must still go off (alarmWake lights the screen)
+  else if (aodOn) emit('tick', true);
   setTimeout(tick, 1000 - (Date.now() % 1000) + 5);
 }
 
@@ -3139,12 +3297,14 @@ export async function loadConfig() {
     const r = await api('/config');
     if (request < appliedConfigRequest || request < writeBarrier) return;
     const before = JSON.stringify(cfg);
+    const previousCharge = cfg.charge;
     const first = cfgVersion === null;
     cfg = { ...DEFAULT_CFG, ...r.config };
     cfgVersion = r.version;
     appliedConfigRequest = request;
     if (first || JSON.stringify(cfg) !== before) {
       store.set('cfg', cfg);
+      if (JSON.stringify(previousCharge) !== JSON.stringify(cfg.charge)) refreshBatteryReminder?.();
       if (JSON.stringify(cfg) !== before) {
         nightBeforeBuild();
         buildLayout();
@@ -3335,7 +3495,7 @@ export let lastStateAt = 0;
 window.onAgentStream = (event, data) => {
   // the stream can send events before its first state (Program.cs sends the backlog first): an event that is only
   // new to this run would dispatch now and again when the replay delivers it — hold them until the state decides
-  if (event === 'open') { streamOn = true; evPre = []; return; }
+  if (event === 'open') { streamOn = true; evPre = []; pollFails = 0; return; } // the agent answers: a later outage starts a fresh back-off
   if (event === 'close') { streamOn = false; return; }
   let d;
   try { d = JSON.parse(data); } catch (_) { return; }
@@ -3372,6 +3532,11 @@ function wokeUp() {
   if (anyNeeds('work') && !streaming()) loadWork();
 }
 
+// Failed polls in a row. While the agent can't be reached, the poll waits 2, 4, 8 and then 10 s between attempts instead
+// of 1 s (#1035): each attempt costs the app a connection, and 10 s is still a quick return once the computer is back.
+let pollFails = 0;
+export const pollWait = (fails) => (fails > 0 ? Math.min(10_000, 1000 * 2 ** fails) : 1000);
+
 export async function poll() {
   // a pending replay must go through even while the stream is live: the stream only sends events newer than
   // its own connect, so the poll is the only way to get the ones the restarted agent queued before it
@@ -3380,13 +3545,14 @@ export async function poll() {
     const replay = evReplay, gen = evGen;
     try {
       const s = await api('/state' + (replay ? '?ev=0' : evSeq != null ? '?ev=' + evSeq : ''));
+      pollFails = 0;
       // disarm only when this replay's own answer applied: a stale answer or a restart armed meanwhile keeps it
       // on, and so does an answer that ends before the seqs pushed out of the full buffer — the next pass gets them
       if (applyState(s, replay ? gen : null) && replay && gen === evGen) { evReplay = s.evSeq != null && s.evSeq < evDrop; evDrop = 0; if (!evReplay) evDrain(); }
     }
-    catch (_) { if (!streaming()) setOnline(false); }
-  }
-  setTimeout(poll, 1000);
+    catch (_) { if (!streaming()) { setOnline(false); pollFails++; } }
+  } else pollFails = 0; // the live stream answers
+  setTimeout(poll, pollWait(pollFails));
 }
 
 // The status pulses (session dots, OBS LED, on-air sign, dictation mic, radio equalizer) are stepped here, not by CSS animations:
@@ -3471,6 +3637,24 @@ window.addEventListener('resize', () => {
 });
 setInterval(reportBattery, 30_000);
 setTimeout(reportBattery, 5000);
+
+if (!PREVIEW && bridge?.battery) {
+  const updateReminder = batteryReminder({
+    store, t,
+    canPresent: () => !nightOn && !dimmed && !idle() &&
+      $('approval').hidden && !document.querySelector('.session-backdrop'),
+  });
+  refreshBatteryReminder = () => {
+    const charge = cfg.charge;
+    let battery = null;
+    if (!idle() && charge?.reminders === true && charge.enabled !== true) {
+      // A USB-only panel can still read its own battery after disconnecting from the agent.
+      try { battery = JSON.parse(bridge.battery()); } catch (_) {}
+    }
+    updateReminder(charge, online ? transport() : 'none', battery);
+  };
+  setInterval(refreshBatteryReminder, 10_000);
+}
 
 // index.html's boot watchdog waits for this: reaching the end of the module means the panel got through its first
 // render, so a throw anywhere above shows up as a message there instead of a black screen.

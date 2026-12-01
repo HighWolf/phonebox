@@ -258,6 +258,16 @@ body.night #pagePauseOverlay { display: none; }
 }
 #ptitle.on { opacity: 1; transform: translate(-50%, 0); }
 
+.battery-reminder {
+  position: fixed; z-index: 19; top: 56px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 24px); padding: 12px;
+  color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 6px 24px #0008;
+}
+body.controls-top .battery-reminder { top: 84px; }
+.battery-reminder div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.battery-reminder button { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px; min-height: 44px; }
+
 #overview {
   position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 15; padding: 12px var(--pad-r) 14px var(--pad-l);
   background: #06080b; display: flex; flex-direction: column; gap: 10px;
@@ -272,6 +282,7 @@ body.night #pagePauseOverlay { display: none; }
 #ovPcs { margin-inline-start: auto; display: flex; gap: 6px; }
 .ov-pc { border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 13px; }
 .ov-pc.on { border-color: rgba(var(--ambient), .8); background: rgba(var(--ambient), .16); font-weight: 600; }
+#ovConn { white-space: nowrap; flex: none; }
 .w-pcswitch { padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }
 .pcs-row { flex: 1; display: flex; flex-wrap: wrap; align-items: center; align-content: center; gap: 8px; min-height: 0; overflow: hidden; }
 .pcs-row .ov-pc { font-size: 15px; padding: 8px 16px; }
@@ -480,6 +491,11 @@ body.night #navCard, body.night #navChip { display: none; }
 .i-mute, .muted-on .i-vol { display: none; }
 .muted-on .i-mute { display: block; color: var(--err); }
 .vol { flex: 1; display: flex; align-items: center; gap: 4px; margin-left: 4px; min-width: 0; }
+/* Align: Center (an option of the widget): the cover with the track, a shorter progress bar, and the buttons with a
+   shorter volume row, all in the middle of the card; a narrow card keeps the bar across its width */
+.w-media.media-centered :is(.m-top, .m-controls) { justify-content: center; }
+.w-media.media-centered .m-progress { align-self: center; width: 70%; min-width: min(100%, 240px); }
+.w-media.media-centered .vol { flex: 0 1 40%; }
 .vol-val { font-size: 11px; color: var(--muted); width: 22px; text-align: right; }
 .volume-unavailable .volr, .w-volume.unavailable .vb { opacity: .35; pointer-events: none; }
 .w-volume.unavailable .vb-v { color: var(--muted); }
@@ -496,7 +512,10 @@ body.offline .offline-msg { display: flex; }
 body.offline .w-media.phone-song .offline-msg { display: none; }
 @container (max-height: 150px) { .w-media .m-progress { display: none; } }
 @container (max-height: 110px) { .w-media .m-top { display: none; } .w-media { justify-content: center; } }
-@container (max-width: 250px) { .w-media .vol { display: none; } }
+/* These widths are the widget's content box, so its inner padding counts against them. The transport buttons take
+   150px and the volume row 68px plus the slider: a narrow widget drops the number first and keeps a 32px slider (#858). */
+@container (max-width: 250px) { .w-media .vol-val { display: none; } }
+@container (max-width: 224px) { .w-media .vol { display: none; } }
 @container (min-height: 230px) and (min-width: 420px) { .w-media .ic.play { width: 62px; height: 62px; } .w-media .ic { width: 52px; height: 52px; } }
 
 /* Preserve physical transport order and isolate measurements from surrounding RTL labels. */
@@ -688,6 +707,8 @@ html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiti
 .gh-sec b { color: var(--text); }
 .gh-list { display: flex; flex-direction: column; gap: 3px; margin-bottom: 5px; }
 .gh-pr { display: flex; align-items: center; gap: 7px; font-size: 12px; min-width: 0; height: 22px; }
+.gh-pr.link { cursor: pointer; border-radius: 5px; }
+.gh-pr.link:active { background: rgba(255, 255, 255, .06); }
 .gh-pr .ci { width: 14px; flex: 0 0 14px; text-align: center; font-size: 11px; font-weight: 700; }
 .gh-pr .ci.SUCCESS { color: #4ade80; }
 .gh-pr .ci.FAILURE, .gh-pr .ci.ERROR { color: #f87171; }
@@ -942,6 +963,22 @@ html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiti
 .mq-state.error .mq-dot { background: var(--err); }
 .mq-state.connected { color: var(--text); }
 .mq-last { white-space: nowrap; }
+.mq-acts[hidden], .mq-go[hidden] { display: none; }
+.mq-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.mq-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; flex-shrink: 0; }
+.mq-btn { flex: 1 1 110px; min-width: 0; min-height: 40px; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 1px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); background: rgba(255, 255, 255, .06); color: var(--text); font: inherit; font-size: 13px; text-align: start; }
+.mq-btn .mq-an { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; font-weight: 600; }
+.mq-as { font-size: 11px; color: var(--muted); min-height: 1em; }
+.mq-btn.toggle.on { border-color: color-mix(in srgb, var(--ok) 55%, transparent); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.mq-btn.toggle.on .mq-as { color: var(--ok); }
+.mq-btn.armed, .mq-slider.armed { border-color: var(--net); box-shadow: 0 0 0 1px var(--net) inset; }
+.mq-btn.armed .mq-as { color: var(--net); }
+.mq-btn.busy, .mq-slider.busy { opacity: .55; }
+.mq-slider { flex: 1 1 100%; display: grid; grid-template-columns: minmax(0, auto) minmax(60px, 1fr) auto auto; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 10px; border: 1px solid var(--line); font-size: 13px; }
+.mq-slider .mq-an { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.mq-range { width: 100%; min-width: 0; accent-color: var(--cpu); touch-action: none; }
+.mq-sv { font-variant-numeric: tabular-nums; min-width: 2.5em; text-align: end; }
+.mq-go { border: 0; border-radius: 8px; padding: 6px 10px; background: var(--net); color: #111; font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .mq-list { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; touch-action: pan-x pan-y; }
 .mq-row { display: grid; grid-template-columns: minmax(3em, 1fr) minmax(0, max-content) auto; align-items: baseline; gap: 8px; font-size: 14px; flex-shrink: 0; }
 .mq-k { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
@@ -1457,6 +1494,15 @@ html.beat-4 .obs-pill.on .obs-led { box-shadow: 0 0 34px rgba(239, 68, 68, .9); 
 .st-event .st-portrait, .st-event .st-avatar, .st-event .st-avatar-fallback { width: 30px; height: 30px; }
 .st-time { color: var(--dim); font-size: 10px; white-space: nowrap; }
 .st-error { color: #f59e0b; font-size: 11px; line-height: 1.3; }
+.w-slack { padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; overflow: hidden; }
+.sl-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 8px; font-size: 13px; }
+.sl-kind { color: var(--cpu); font-weight: 700; text-align: center; }
+.sl-info { display: flex; flex-direction: column; min-width: 0; }
+.sl-line, .sl-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sl-where { color: var(--muted); }
+.sl-where::before { content: '·'; padding: 0 5px; }
+.sl-text { color: var(--muted); font-size: 11px; }
+.sl-time { align-self: start; color: var(--dim); font-size: 10px; white-space: nowrap; }
 .w-ha { padding: 9px 10px; display: flex; flex-direction: column; gap: 6px; }
 .w-ha .w-title { color: #41bdf5; }
 .ha-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); grid-auto-rows: minmax(64px, 1fr); gap: 6px; overflow: hidden; }
@@ -1685,6 +1731,13 @@ body.dimmed::after { opacity: .65; pointer-events: auto; }
 body.waking::after { opacity: 0; pointer-events: auto; transition: opacity .2s ease; }
 #nClock { font-size: 34vh; font-weight: 200; letter-spacing: -0.04em; line-height: 1; }
 #nDate { font-size: 16px; margin-top: 6px; text-transform: capitalize; }
+/* AOD (#859): one weather line under the night clock, and the way out a tap shows for a few seconds */
+#nWx { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 20px; }
+#nWx[hidden], #nAodExit[hidden] { display: none; }
+#nWx .ico { width: 1.2em; height: 1.2em; }
+.nwx-temp { font-weight: 600; }
+#nAodExit { margin-top: 22px; padding: 10px 22px; border-radius: 999px; border: 1px solid #4a3a33; background: transparent;
+  color: inherit; font: inherit; font-size: 15px; }
 
 /* ---------- rules ---------- */
 .w-rules, .w-chargecare, .w-nextup, .w-moon { padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }
@@ -1718,6 +1771,17 @@ body.waking::after { opacity: 0; pointer-events: auto; transition: opacity .2s e
 .nu-track { margin-top: 6px; }
 .nu-track i { background: var(--nu, rgb(var(--ambient))); }
 .w-nextup > :not(.nu-title) { flex-shrink: 0; }
+/* Next alarm (widgets/time.js): the phone's next Clock alarm; tap opens the Clock app, + adds an alarm there */
+.w-alarm { padding: 9px 12px; display: flex; flex-direction: column; gap: 2px; cursor: pointer; }
+.al-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+.al-add { width: 32px; height: 32px; flex-shrink: 0; }
+.al-show { all: unset; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; cursor: inherit; }
+.al-show:focus-visible { outline: 2px solid rgb(var(--ambient)); outline-offset: 2px; border-radius: 6px; }
+.al-time { font-size: clamp(22px, 22cqmin, 72px); font-weight: 700; line-height: 1.05; font-variant-numeric: tabular-nums; margin-top: auto; }
+.al-day { font-size: 13px; font-weight: 600; color: rgb(var(--ambient)); text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.al-left { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: auto; }
+.w-alarm.none .al-time { color: var(--muted); }
+@container (max-height: 110px) { .w-alarm .w-title { display: none; } .al-time { font-size: clamp(18px, 34cqh, 40px); } }
 @container (max-height: 110px) { .w-nextup .w-title { display: none; } .nu-title { -webkit-line-clamp: 1; font-size: clamp(15px, 14cqh, 22px); } .nu-meta { margin-top: 0; } .nu-track { margin-top: auto; } }
 
 /* ---------- moon ---------- */
@@ -2019,3 +2083,19 @@ body.controls-top .ap-foot { order: -1; margin-bottom: 4px; }
 .ls-spd > span:last-child { font-size: 16px; white-space: normal; overflow: visible; text-overflow: clip; }
 .ls-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #10b981; box-shadow: 0 0 7px rgba(16, 185, 129, .7); margin-inline-end: 6px; position: relative; top: 2px; }
 .ls-dot.on { background: #f59e0b; box-shadow: 0 0 7px rgba(245, 158, 11, .8); }
+
+/* Prayer times (widgets/prayer-times.js): offline daily schedule and live countdown to the next prayer */
+.w-prayer-times { padding: 9px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
+.pt-next { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); padding-bottom: 5px; min-width: 0; }
+.pt-next-name { font-size: clamp(13px, 11cqh, 22px); font-weight: 700; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-cd { font-size: clamp(14px, 12cqh, 24px); font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); flex: none; direction: ltr; }
+.pt-list { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: space-evenly; gap: 2px; overflow: hidden; }
+.pt-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 6px; border-radius: 6px; font-size: clamp(11px, 8cqh, 16px); color: var(--muted); min-width: 0; }
+.pt-row.pt-sub { opacity: .72; font-size: clamp(10px, 7cqh, 14px); }
+.pt-row.now { background: rgba(45, 212, 191, .14); color: var(--text); font-weight: 600; }
+.pt-row.now .pt-v { color: var(--accent); }
+.pt-k { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-v { font-variant-numeric: tabular-nums; flex: none; direction: ltr; }
+.pt-note { margin: auto; font-size: 12px; color: var(--muted); text-align: center; padding: 0 8px; }
+.pt-est { font-size: 10px; color: var(--muted); opacity: .85; text-align: center; }
+.pt-note[hidden], .pt-est[hidden], .pt-next[hidden], .pt-list[hidden] { display: none; }

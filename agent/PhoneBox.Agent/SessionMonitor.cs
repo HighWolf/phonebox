@@ -29,6 +29,8 @@ public sealed record AgentSession(string Id, string Tool, string Name, string Pr
 ///  - Antigravity (opt-in): recent user transcripts under ~/.gemini/antigravity/brain and ~/.gemini/antigravity-cli/brain
 ///  - OpenCode: recent sessions from the local HTTP API of its background service (native and in WSL)
 ///  - Pi (opt-in): recent sessions from the JSONL files under ~/.pi/agent/sessions
+///  - Gentle Shell (opt-in): recent sessions from the JSONL files under ~/.gentle-shell/agent/sessions (Gentle Shell
+///    is Pi with its own agent folder, so it is read by the same reader and shown as its own tool)
 /// </summary>
 public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigStore? config = null) : BackgroundService
 {
@@ -77,13 +79,15 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         var opencode = config?.Get().OpenCode.ShareSessionTitles ?? false;
         var antigravity = config?.Get().Antigravity.ShareSessionTitles ?? false;
         var pi = config?.Get().Pi.ShareSessionTitles ?? false;
-        if (claude && opencode && antigravity && pi) return all;
+        var gentleShell = config?.Get().GentleShell.ShareSessionTitles ?? false;
+        if (claude && opencode && antigravity && pi && gentleShell) return all;
         return all.Select(s => s.Tool switch
         {
             "claude" when !claude => s with { Title = null },
             "opencode" when !opencode => s with { Title = null, Name = OpenCodeSessions.ShortId(s.Id["opencode:".Length..]) },
             "antigravity" when !antigravity => s with { Title = null },
             "pi" when !pi => s with { Title = null },
+            "gentle-shell" when !gentleShell => s with { Title = null },
             _ => s,
         }).ToList();
     }
@@ -124,16 +128,20 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
             {
                 try { list.AddRange(ReadCursor()); } catch (Exception ex) { log.LogDebug("cursor sessions: {Msg}", ex.Message); }
             }
-            // Pi sessions are off until Settings › General › Pi sessions is enabled.
-            if (config?.Get().Pi.Sessions == true)
+            // Pi and Gentle Shell sessions are each off until their switch in Settings › General is enabled. They share
+            // one session format and one reader; only the agent folder and the tool id differ, so a machine with both
+            // shows two entries.
+            var piSources = PiSources(config?.Get().Pi, config?.Get().GentleShell);
+            var piTitles = config?.Get().Pi.ShareSessionTitles == true;
+            var shellTitles = config?.Get().GentleShell.ShareSessionTitles == true;
+            foreach (var source in piSources)
             {
-                try { list.AddRange(ReadPi(titles: config!.Get().Pi.ShareSessionTitles)); }
-                catch (Exception ex) { log.LogDebug("pi sessions: {Msg}", ex.Message); }
+                try { list.AddRange(ReadPi(source.SessionsRoot, titles: source.Tool == PiTool ? piTitles : shellTitles, tool: source.Tool)); }
+                catch (Exception ex) { log.LogDebug("{Tool} sessions: {Msg}", source.Tool, ex.Message); }
             }
-            else
-            {
-                ClearPiCache();
-            }
+            // A switch that is now off forgets its own folder, so the privacy page's "turning the setting off forgets
+            // what was read" holds for each agent while the other keeps running.
+            TrimPiCache(piSources.Select(source => source.SessionsRoot));
             // Antigravity sessions are off until Settings › General › Antigravity sessions is enabled.
             if (config?.Get().Antigravity.Sessions == true)
             {
@@ -544,17 +552,22 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         long? OutputTokens, long? CachedInputTokens, long? ReasoningTokens, long? LastInputTokens,
         long? ContextWindow, long? LastActivityAt, long? TurnStartedAt, string? Lifecycle, string? LastTool, long ReadOffset);
 
-    /// <summary>Scans metadata and counters once, then follows appended lines; no prompts or tool arguments leave the Mac.</summary>
+    /// <summary>
+    /// A line longer than this is skipped unread when following a rollout. The lines read (token counts, turn context,
+    /// tool calls) are small; the long ones are base instructions and tool output (#1048).
+    /// </summary>
+    internal const int MaxCodexLineBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Scans metadata and counters once, then follows appended lines; no prompts or tool arguments leave the Mac.
+    /// The file is read a block at a time and only the lines that can carry a counter are parsed, so a rollout of
+    /// hundreds of megabytes costs a bounded buffer, not several times its size (#1048).
+    /// </summary>
     private static CodexDetails ReadCodexDetails(string path, CodexDetails? previous, long previousLength)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var start = previous is null ? 0 : previousLength;
         fs.Seek(start, SeekOrigin.Begin);
-        using var buffer = new MemoryStream();
-        fs.CopyTo(buffer);
-        var bytes = buffer.ToArray();
-        var complete = Array.LastIndexOf(bytes, (byte)'\n') + 1;
-        var lines = Encoding.UTF8.GetString(bytes, 0, complete).Split('\n');
         var model = previous?.Model;
         var effort = previous?.Effort;
         var lifecycle = previous?.Lifecycle;
@@ -568,15 +581,17 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         var reasoningTokens = previous?.ReasoningTokens;
         var lastInputTokens = previous?.LastInputTokens;
         var contextWindow = previous?.ContextWindow;
-        foreach (var l in lines)
+        var complete = ForEachLine(fs, MaxCodexLineBytes, line =>
         {
-            if (!l.Contains("\"event_msg\"") && !l.Contains("\"turn_context\"")
-                && !l.Contains("\"custom_tool_call\"") && !l.Contains("\"function_call\"")) continue;
+            var span = line.Span;
+            if (span.IndexOf("\"event_msg\""u8) < 0 && span.IndexOf("\"turn_context\""u8) < 0
+                && span.IndexOf("\"custom_tool_call\""u8) < 0 && span.IndexOf("\"function_call\""u8) < 0) return;
+            if (span.StartsWith("\uFEFF"u8)) line = line[3..];
             try
             {
-                using var doc = JsonDocument.Parse(l);
+                using var doc = JsonDocument.Parse(line);
                 var root = doc.RootElement;
-                if (!root.TryGetProperty("payload", out var payload)) continue;
+                if (!root.TryGetProperty("payload", out var payload)) return;
                 var type = Str(root, "type");
                 var eventType = Str(payload, "type");
                 var ts = DateTimeOffset.TryParse(Str(root, "timestamp"), out var dt) ? dt.ToUnixTimeMilliseconds() : (long?)null;
@@ -611,9 +626,52 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
                     lastTool = Str(payload, "name") ?? lastTool;
             }
             catch (JsonException) { }
-        }
+        });
         return new CodexDetails(model, effort, totalTokens, inputTokens, outputTokens, cachedInputTokens,
             reasoningTokens, lastInputTokens, contextWindow, lastActivityAt, turnStartedAt, lifecycle, lastTool, start + complete);
+    }
+
+    /// <summary>
+    /// Calls <paramref name="onLine"/> for each complete line from the stream's position (without its newline), reading
+    /// a block at a time into one buffer. A line longer than <paramref name="maxLine"/> bytes is skipped without being
+    /// held. Returns how many bytes the complete lines took, so a line still being written is read again next time.
+    /// </summary>
+    internal static long ForEachLine(Stream stream, int maxLine, Action<ReadOnlyMemory<byte>> onLine)
+    {
+        var most = maxLine + 1;   // a line of maxLine bytes and its newline
+        var buf = new byte[Math.Min(64 * 1024, most)];
+        int len = 0;              // bytes held in buf
+        long bufAt = 0;           // where buf[0] is, counted from the stream's position
+        long complete = 0;        // the end of the last complete line, counted the same way
+        var skipping = false;     // the current line passed maxLine: its bytes are dropped until its newline
+        while (true)
+        {
+            if (len == buf.Length)
+            {
+                if (buf.Length >= most) { skipping = true; bufAt += len; len = 0; }
+                else Array.Resize(ref buf, (int)Math.Min((long)buf.Length * 2, most));
+            }
+            var n = stream.Read(buf, len, buf.Length - len);
+            if (n <= 0) return complete;
+            var from = len;
+            len += n;
+            var lineStart = 0;
+            int nl;
+            while ((nl = Array.IndexOf(buf, (byte)'\n', from, len - from)) >= 0)
+            {
+                if (!skipping) onLine(buf.AsMemory(lineStart, nl - lineStart));
+                skipping = false;
+                lineStart = from = nl + 1;
+                complete = bufAt + lineStart;
+            }
+            if (skipping) { bufAt += len; len = 0; continue; }
+            if (lineStart > 0)
+            {
+                Buffer.BlockCopy(buf, lineStart, buf, 0, len - lineStart);
+                len -= lineStart;
+                bufAt += lineStart;
+            }
+        }
     }
 
     /// <summary>

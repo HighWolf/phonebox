@@ -3,8 +3,26 @@ namespace PhoneBox.Agent;
 public sealed class ControlDeckConfig
 {
     public bool AllowListening { get; set; }
+    /// <summary>Windows: the output Listen to PC audio captures, by its device id; "" is the system default. It stays
+    /// on this computer.</summary>
+    [System.Text.Json.Serialization.JsonConverter(typeof(LenientStringJsonConverter))]
+    public string ListenDevice { get; set; } = "";
     public bool AllowPower { get; set; }
     public bool AllowOnlineRadioLogos { get; set; }
+    /// <summary>
+    /// Linux level meters (parec), off by default: reading what an output or application plays makes KDE Plasma's tray
+    /// say the agent is using the microphone, so the user turns them on knowingly. Off, nothing starts parec. Windows
+    /// reads its meters from Core Audio and ignores this. A hand-edited null reads as off.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool LinuxLevels { get; set; }
+    /// <summary>
+    /// "Allow PC audio listening" on Linux, its own key, off by default: <see cref="AllowListening"/> was only a Windows
+    /// switch before Linux could listen, so a config that turned it on then must not start real capture now without
+    /// being asked again. Windows and macOS ignore this. A hand-edited null reads as off.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool LinuxListening { get; set; }
     public List<DeckAction> Actions { get; set; } = [];
     public List<DeckProfile> Profiles { get; set; } = [];
     public string? SpotifyToken { get; set; }
@@ -75,7 +93,19 @@ internal interface IDeckNative : IDisposable
     /// <summary>Moves an application's streams to an output: how many streams it has (0 when it plays nothing), or null
     /// when the output is unknown, a move failed or the request was cancelled before the next move.</summary>
     int? RouteApplication(string application, string deviceId, CancellationToken ct = default) => null;
+    /// <summary>A phone is about to show the audio: a backend that meters on demand (parec on Linux) starts its meters
+    /// for a few seconds. Windows reads the levels from Core Audio on every listing.</summary>
+    void WantLevels() { }
+    /// <summary>The devices and application streams with their peaks, for the phone's meters between state requests:
+    /// cheap enough to read ten times a second, and never starting anything. Windows reads them from Core Audio with
+    /// the listing; Linux reads only the meters already running.</summary>
+    DeckAudio? Levels() => Audio();
+    /// <summary>Levels are no longer allowed (the Linux opt-in was turned off): on-demand meters stop at once.</summary>
+    void DropLevels() { }
     IReadOnlyList<DeckMonitor> Monitors();
+    /// <summary>The monitors; with <paramref name="brightness"/> false their brightness is not asked for (it reads as
+    /// null), for a backend where that read talks to the monitor itself (DDC/CI on Windows).</summary>
+    IReadOnlyList<DeckMonitor> Monitors(bool brightness) => Monitors();
     bool Brightness(string id, int value);
     IReadOnlyList<DeckItem> PowerPlans();
     Task<bool> PlatformAction(string kind, string target, string? argument, int value, CancellationToken ct);
@@ -99,4 +129,25 @@ internal interface IDeckNative : IDisposable
     IReadOnlyList<DeckItem> MidiPorts();
     void Midi(int port, string message, int value);
     IAsyncEnumerable<DeckAudioPacket> Listen(CancellationToken ct);
+    /// <summary>Captures the named output, or the default one for "". A platform that cannot pick refuses a name.</summary>
+    IAsyncEnumerable<DeckAudioPacket> Listen(string? device, CancellationToken ct) =>
+        string.IsNullOrEmpty(device) ? Listen(ct) : throw new ListenDeviceUnavailableException();
 }
+
+internal static class ListenStartup
+{
+    /// <summary>One step of starting a capture. With an output chosen, a failure means that output is not available
+    /// (it can go away right after it was found); without one, and on a cancel, the error stays what it is.</summary>
+    public static T Step<T>(string? device, Func<T> step)
+    {
+        try { return step(); }
+        catch (Exception ex) when (!string.IsNullOrEmpty(device) && ex is not OperationCanceledException)
+        {
+            throw new ListenDeviceUnavailableException(ex);
+        }
+    }
+}
+
+/// <summary>The output chosen for Listen to PC audio is not there (unplugged, disabled, or not an output).</summary>
+public sealed class ListenDeviceUnavailableException(Exception? inner = null)
+    : Exception("The output chosen for Listen to PC audio is not available", inner);

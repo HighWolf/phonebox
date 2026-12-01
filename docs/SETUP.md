@@ -29,7 +29,8 @@ Setup installs the [latest release](https://github.com/ersinkoc/phonebox/release
 3. **Installs adb if it is missing**, after asking. adb is the USB link to the phone. Setup gets it from winget, Homebrew or
    your distribution (apt, dnf, pacman, zypper), or from Google's download as a fallback.
 4. **Offers optional helpers** for more widgets. On Linux: `playerctl` for Now Playing, `pactl` for volume and the Control
-   Deck's audio widgets (package `pulseaudio-utils` on Debian, Ubuntu and Fedora, `libpulse` on Arch), and `xprintidle`.
+   Deck's audio widgets (package `pulseaudio-utils` on Debian, Ubuntu and Fedora, `libpulse` on Arch), `xprintidle`, and `rsvg-convert`
+   for app icons that are only SVG (`librsvg2-bin`; offered whenever it is missing, since ImageMagick's policy may refuse SVG).
    On macOS: `nowplaying-cli`.
 5. **Installs the agent for your user only**:
 
@@ -119,6 +120,10 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
   OPTIONS+="static_node=uinput"` in `/etc/udev/rules.d/60-uinput.rules`, `sudo usermod -aG uinput $USER`, then
   restart. Any program you run can then send key presses and mouse input, as PhoneBox does. ydotool presses the keys
   of a US layout, so on other layouts some characters come out different, and it types only ASCII.
+- **The Trackpad widget on Linux** moves the pointer with `xdotool` on X11. On Wayland (KDE Plasma, GNOME, wlroots)
+  xdotool reaches only XWayland windows, so it uses `ydotool` **1.x** (Ubuntu 26.04, Debian 13, Fedora and Arch
+  package it), whose `ydotoold` service must be running: 0.1.x can't hold a button or turn the wheel, so drag and
+  scroll would not work, and the agent's log says why. The same `/dev/uinput` access as above applies.
 - **On macOS**, the agent is signed with PhoneBox's own certificate, not an Apple Developer ID. The first time,
   macOS may ask whether it may control Music or Spotify (for Now Playing), or accept incoming connections (with Wi-Fi
   on). Shortcuts that press keys, and the Trackpad widget (its mouse events and its gestures), need *System Settings ›
@@ -154,9 +159,14 @@ Update a portable copy manually. Wi-Fi pairing below works without Android USB d
 
 - **Over USB** (recommended): it wakes the phone on plug-in, updates the app and falls back to USB when Wi-Fi drops.
   The phone needs Android 5.0 or later (Android 6 or later recommended) with USB debugging turned on:
-  1. *Settings › About phone*: tap *Build number* seven times.
-  2. *Developer options*: turn on *USB debugging*. On Xiaomi, Redmi and POCO, also turn on *Install via USB*.
-  3. Plug the phone in with a data cable and answer *Allow USB debugging?* with *Allow*.
+  1. *Settings › About phone*: tap *Build number* seven times (on Xiaomi, Redmi and POCO: *MIUI version* or *OS
+     version*).
+  2. *Developer options*: turn on *USB debugging*. On Xiaomi, Redmi and POCO (MIUI / HyperOS), also turn on
+     *Install via USB* and *USB debugging (Security settings)*, then **restart the phone**: without the second switch
+     MIUI refuses the wake-up and keep-awake commands, and it only takes effect after a restart.
+  3. Plug the phone in with a data cable and answer *Allow USB debugging?* with *Allow*. On MIUI, installing the
+     app over USB also asks for a confirmation on the phone (on some versions for updates too), and the install is
+     cancelled (`INSTALL_FAILED_USER_RESTRICTED`) if nobody answers it in time.
 
   Setup installs the app, or use *Settings › General › Install the phone app* later. Then the phone wakes up and
   opens the panel whenever it is plugged in.
@@ -252,17 +262,18 @@ already off, turn *Stay awake* back on in the phone's Developer options, or run
 | CPU, RAM, network, disks, ping | ✓ | ✓ | ✓ |
 | CPU temperature | LibreHardwareMonitor | ✓ (hwmon) | — |
 | CPU power | LibreHardwareMonitor | RAPL, where the agent may read it (most distributions allow only root) | — |
-| GPU load, VRAM, temperature | Any vendor (Windows GPU counters); NVIDIA adds power, fan and clocks (`nvidia-smi`), AMD / Intel add them with LibreHardwareMonitor | NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915` / `xe`: load and clock) | Apple silicon (`ioreg`) |
+| GPU load, VRAM, temperature | Any vendor (Windows GPU counters); NVIDIA adds power, fan and clocks (`nvidia-smi`), AMD / Intel add them with LibreHardwareMonitor | NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915` / `xe`: load and clock) | Apple silicon (`ioreg`); a discrete AMD GPU or eGPU in an Intel Mac adds its memory, temperature and power |
 | Now playing + controls | ✓ (apps in Windows' media controls) | ✓ (MPRIS via `playerctl`) | System media, including browser video, with `nowplaying-cli`; Spotify and Music fallback |
 | Volume | ✓ | ✓ (`wpctl` / `pactl`) | ✓ |
 | Control Deck: audio devices, microphone, per-app volume | ✓ | ✓ (`pactl`) | — (system output only) |
+| Control Deck: display brightness | ✓ (DDC/CI, laptop panel) | KDE Plasma 6.2 or later (its own brightness service: laptop panel and external monitors) | — |
 | Processes, end one / all | ✓ | ✓ (your own) | ✓ (your own) |
-| App icons | ✓ | ✓ (icon theme) | ✓ (app bundles) |
+| App icons | ✓ | ✓ (icon theme; SVG-only icons, as most KDE and GNOME apps have, need `rsvg-convert` from `librsvg2-bin` or ImageMagick) | ✓ (app bundles) |
 | Shortcuts, lock, screen off | ✓ | ✓ (`loginctl`; screen off: `xset` on X11, `kscreen-doctor` on KDE Plasma Wayland, Mutter over D-Bus on GNOME Wayland) | ✓ (`open`, `pmset`) |
 | Command widgets | PowerShell | bash | zsh |
 | Claude / Codex quotas & sessions, GitHub, webhooks | ✓ | ✓ | ✓ (Claude token from the Keychain) |
-| Tray icon | ✓ | — (settings in the browser) | — |
-| Start at login | Startup folder | systemd user service | launchd agent |
+| Tray icon | ✓ | — (settings in the browser) | Menu bar icon when run as `PhoneBox.app`; none for the agent `setup.sh` starts |
+| Start at login | Startup folder | systemd user service | launchd agent (`setup.sh`, or PhoneBox.app's *Start at Login*) |
 
 On Windows, Now playing shows the apps that appear in Windows' own media controls (the panel above the volume in Quick Settings): Spotify, browsers, Media Player and most streaming apps. A player that does not report itself there, such as VLC 3, stays blank on the phone. While no other app is in those controls, play / pause sends the keyboard's media key, which such a player may act on (VLC does when its media keys are global hotkeys or it is in front), but the phone cannot tell whether it plays.
 
@@ -366,6 +377,23 @@ stop", the agent could only send `adb kill-server`, which a hung server may igno
 To recover at once from a local adb server, end `adb.exe` in Task Manager (`pkill adb` on Linux and macOS):
 `adb kill-server` asks the server itself, so a hung one may not answer it. With `ADB_SERVER_SOCKET` or
 `ANDROID_ADB_SERVER_ADDRESS` pointing at another machine, restart the adb server on that machine instead.
+</details>
+
+<details><summary><b>Xiaomi, Redmi or POCO: the phone doesn't wake, or the app won't install over USB.</b></summary>
+
+When `agent.log` keeps saying `failed to wake phone … ADB exited with code 255` while the phone stays connected, or
+adb reports `Injecting to another application requires INJECT_EVENTS permission`, MIUI is probably blocking input and
+settings changes over adb: turn on *Developer options › USB debugging (Security settings)* and **restart the phone**;
+the switch has no effect until then. (Code 255 alone can also mean the USB connection dropped; see the next entry.) MIUI may ask you to sign in to a Mi account to turn it on.
+
+When an install over USB ends with `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`, either MIUI asked
+for a confirmation on the phone and nobody answered it in time, or installs over USB are restricted on the phone
+(*Install via USB* alone doesn't lift that; look for *USB installation management* or a similar entry in MIUI's
+security or permissions settings, as the name varies by version). Install again and confirm on the phone, or copy the APK to
+the phone (`adb push PhoneBox-<version>.apk /sdcard/Download/`, with `-s <serial>` from `adb devices` when more
+than one device is connected), check it against the release's
+`SHA256SUMS-<version>.txt`, and install it
+from the phone's file manager.
 </details>
 
 <details><summary><b>The phone keeps dropping off USB.</b></summary>
